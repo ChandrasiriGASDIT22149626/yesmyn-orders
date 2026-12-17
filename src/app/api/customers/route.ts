@@ -1,8 +1,8 @@
 import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CustomerModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canCreateOrders } from "@/lib/auth/permissions";
 import { isValidSriLankanPhone, normalizeSriLankanPhone } from "@/lib/utils/phone";
@@ -19,10 +19,6 @@ const createCustomerSchema = z.object({
   district: z.string().trim().min(2).optional(),
 });
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 export async function GET(request: NextRequest) {
   const auth = await requireApiStaff();
   if (!auth.ok) return auth.response;
@@ -32,34 +28,41 @@ export async function GET(request: NextRequest) {
   const search = (sp.get("search") ?? "").trim();
   const phoneLookup = (sp.get("phone") ?? "").trim();
   const page = Math.max(1, Number.parseInt(sp.get("page") ?? "1", 10) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number.parseInt(sp.get("pageSize") ?? "25", 10) || 25));
+  const pageSize = Math.min(
+    100,
+    Math.max(1, Number.parseInt(sp.get("pageSize") ?? "25", 10) || 25)
+  );
 
-  let filter: Record<string, unknown> = {};
+  let where: Prisma.CustomerWhereInput = {};
   if (phoneLookup) {
     const norm = normalizeSriLankanPhone(phoneLookup);
     const digitsOnly = phoneLookup.replace(/[^0-9]/g, "");
     if (norm.length >= 3 || digitsOnly.length >= 3) {
-      const orConds = [];
-      if (norm) orConds.push({ phone: new RegExp(escapeRegex(norm), "i") });
-      if (digitsOnly) orConds.push({ phone: new RegExp(escapeRegex(digitsOnly), "i") });
-      filter = { $or: orConds };
+      const orConds: Prisma.CustomerWhereInput[] = [];
+      if (norm) orConds.push({ phone: { contains: norm, mode: "insensitive" } });
+      if (digitsOnly) orConds.push({ phone: { contains: digitsOnly, mode: "insensitive" } });
+      where = { OR: orConds };
     }
   } else if (search) {
     const normSearch = normalizeSriLankanPhone(search);
-    const rx = new RegExp(escapeRegex(search), "i");
-    const normRx = new RegExp(escapeRegex(normSearch), "i");
-    filter = {
-      $or: [{ full_name: rx }, { phone: rx }, { phone: normRx }],
+    where = {
+      OR: [
+        { full_name: { contains: search, mode: "insensitive" } },
+        { phone: { contains: search, mode: "insensitive" } },
+        { phone: { contains: normSearch, mode: "insensitive" } },
+      ],
     };
   }
 
   const [docs, totalCount] = await Promise.all([
-    CustomerModel.find(filter)
-      .sort({ last_order_at: -1, created_at: -1 })
-      .skip((page - 1) * pageSize)
-      .limit(pageSize)
-      .lean(),
-    CustomerModel.countDocuments(filter),
+    prisma.customer.findMany({
+      where,
+      include: { addresses: true },
+      orderBy: [{ last_order_at: "desc" }, { created_at: "desc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.customer.count({ where }),
   ]);
 
   return NextResponse.json({
@@ -91,7 +94,10 @@ export async function POST(request: NextRequest) {
   const v = parsed.data;
   const normPhone = normalizeSriLankanPhone(v.phone);
 
-  const existing = await CustomerModel.findOne({ phone: normPhone }).lean();
+  const existing = await prisma.customer.findUnique({
+    where: { phone: normPhone },
+    include: { addresses: true },
+  });
   if (existing) {
     return NextResponse.json(
       {
@@ -103,30 +109,30 @@ export async function POST(request: NextRequest) {
   }
 
   const custId = crypto.randomUUID();
-  const addresses =
-    v.address_line && v.city && v.district
-      ? [
-          {
-            id: crypto.randomUUID(),
-            customer_id: custId,
-            label: "Primary",
-            address_line: v.address_line,
-            city: v.city,
-            district: v.district,
-            is_default: true,
-          },
-        ]
-      : [];
-
-  const created = await CustomerModel.create({
-    _id: custId,
-    full_name: v.full_name,
-    phone: normPhone,
-    alt_phone: v.alt_phone ? normalizeSriLankanPhone(v.alt_phone) : null,
-    email: v.email || null,
-    notes: v.notes || null,
-    addresses,
-    created_by: auth.userId,
+  const created = await prisma.customer.create({
+    data: {
+      id: custId,
+      full_name: v.full_name,
+      phone: normPhone,
+      alt_phone: v.alt_phone ? normalizeSriLankanPhone(v.alt_phone) : null,
+      email: v.email || null,
+      notes: v.notes || null,
+      created_by: auth.userId,
+      addresses:
+        v.address_line && v.city && v.district
+          ? {
+              create: {
+                id: crypto.randomUUID(),
+                label: "Primary",
+                address_line: v.address_line,
+                city: v.city,
+                district: v.district,
+                is_default: true,
+              },
+            }
+          : undefined,
+    },
+    include: { addresses: true },
   });
 
   return NextResponse.json(

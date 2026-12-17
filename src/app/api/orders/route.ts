@@ -1,16 +1,25 @@
 import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { OrderModel, ReturnRecordModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { createOrderTx } from "@/lib/db/services";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canCreateOrders } from "@/lib/auth/permissions";
-import { ACTIVE_PENDING_STATUSES } from "@/lib/constants";
+import { ACTIVE_PENDING_STATUSES, ALL_ORDER_STATUSES, ORDER_SIZES } from "@/lib/constants";
 import { deriveProductCode } from "@/lib/excel/order-import";
 import { orderCrudCreateSchema, orderFormSchema } from "@/lib/validations/schemas";
 import { normalizeSriLankanPhone } from "@/lib/utils/phone";
-import type { OrderItemRecord, OrderRecord, StaffRole } from "@/types/database";
+import type {
+  OrderItemRecord,
+  OrderRecord,
+  OrderSize,
+  OrderSource,
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  StaffRole,
+} from "@/types/database";
 
 const createOrderBodySchema = orderFormSchema.and(
   z.object({
@@ -20,15 +29,27 @@ const createOrderBodySchema = orderFormSchema.and(
 
 export const dynamic = "force-dynamic";
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+const VALID_PAYMENT_STATUSES: PaymentStatus[] = [
+  "PAID",
+  "UNPAID",
+  "PARTIALLY_PAID",
+  "VERIFICATION_PENDING",
+  "REFUNDED",
+];
+const VALID_PAYMENT_METHODS: PaymentMethod[] = ["COD", "BANK_TRANSFER", "CASH", "OTHER"];
+const VALID_ORDER_SOURCES: OrderSource[] = [
+  "website",
+  "facebook",
+  "instagram",
+  "whatsapp",
+  "other",
+];
 
-function getRoleOrderVisibilityFilter(role: StaffRole): Record<string, unknown> {
+function getRoleOrderVisibilityFilter(role: StaffRole): Prisma.OrderWhereInput | null {
   if (role === "dispatch_staff") {
     return {
       order_status: {
-        $in: [
+        in: [
           "NEW",
           "CONFIRMED",
           "PROCESSING",
@@ -45,11 +66,11 @@ function getRoleOrderVisibilityFilter(role: StaffRole): Record<string, unknown> 
   if (role === "delivery_manager") {
     return {
       order_status: {
-        $in: ["READY_TO_DISPATCH", "DISPATCHED", "DELIVERED", "RETURNED", "DELIVERY_FAILED"],
+        in: ["READY_TO_DISPATCH", "DISPATCHED", "DELIVERED", "RETURNED", "DELIVERY_FAILED"],
       },
     };
   }
-  return {};
+  return null;
 }
 
 export async function GET(request: NextRequest) {
@@ -72,111 +93,127 @@ export async function GET(request: NextRequest) {
   const courierId = sp.get("courierId") ?? "";
   const dispatchDate = sp.get("dispatchDate") ?? "";
   const orderDate = sp.get("orderDate") ?? "";
-  const sortDir = sp.get("sort") === "oldest" ? 1 : -1;
+  const sortDir: "asc" | "desc" = sp.get("sort") === "oldest" ? "asc" : "desc";
   const page = Math.max(1, Number.parseInt(sp.get("page") ?? "1", 10) || 1);
-  const pageSize = Math.min(200, Math.max(1, Number.parseInt(sp.get("pageSize") ?? "25", 10) || 25));
+  const pageSize = Math.min(
+    200,
+    Math.max(1, Number.parseInt(sp.get("pageSize") ?? "25", 10) || 25)
+  );
 
-  const conditions: Record<string, unknown>[] = [];
+  const conditions: Prisma.OrderWhereInput[] = [];
   const roleFilter = getRoleOrderVisibilityFilter(auth.profile.role);
-  if (Object.keys(roleFilter).length > 0) {
+  if (roleFilter) {
     conditions.push(roleFilter);
   }
 
   if (view === "pending") {
-    conditions.push({ order_status: { $in: ACTIVE_PENDING_STATUSES } });
+    conditions.push({ order_status: { in: ACTIVE_PENDING_STATUSES } });
   } else if (view === "confirmed") {
-    conditions.push({
-      order_status: { $in: ["CONFIRMED", "Confirmed", "confirmed"] },
-    });
+    conditions.push({ order_status: "CONFIRMED" });
   } else if (view === "processing") {
-    conditions.push({
-      order_status: { $in: ["PROCESSING", "Processing", "processing"] },
-    });
+    conditions.push({ order_status: "PROCESSING" });
   } else if (view === "delivered") {
-    conditions.push({
-      order_status: { $in: ["DELIVERED", "Delivered", "delivered"] },
-    });
+    conditions.push({ order_status: "DELIVERED" });
   } else if (view === "returned") {
-    conditions.push({
-      order_status: {
-        $in: ["RETURNED", "RETURN", "Returned", "Return", "returned", "return"],
-      },
-    });
+    conditions.push({ order_status: "RETURNED" });
   }
 
   if (search) {
-    const rx = new RegExp(escapeRegex(search), "i");
     conditions.push({
-      $or: [
-        { order_number: rx },
-        { customer_name: rx },
-        { customer_phone: rx },
-        { product_code: rx },
-        { product_name: rx },
-        { colour: rx },
-        { "items.product_name": rx },
-        { "items.product_code": rx },
-        { "items.colour": rx },
-        { tracking_number: rx },
-        { courier_name: rx },
+      OR: [
+        { order_number: { contains: search, mode: "insensitive" } },
+        { customer_name: { contains: search, mode: "insensitive" } },
+        { customer_phone: { contains: search, mode: "insensitive" } },
+        { product_code: { contains: search, mode: "insensitive" } },
+        { product_name: { contains: search, mode: "insensitive" } },
+        { colour: { contains: search, mode: "insensitive" } },
+        { tracking_number: { contains: search, mode: "insensitive" } },
+        { courier_name: { contains: search, mode: "insensitive" } },
+        {
+          items: {
+            some: {
+              OR: [
+                { product_name: { contains: search, mode: "insensitive" } },
+                { product_code: { contains: search, mode: "insensitive" } },
+                { colour: { contains: search, mode: "insensitive" } },
+              ],
+            },
+          },
+        },
       ],
     });
   }
 
   if (dateFrom || dateTo) {
     if (view === "delivered") {
-      const range: Record<string, Date> = {};
-      if (dateFrom) range.$gte = new Date(`${dateFrom}T00:00:00.000+05:30`);
-      if (dateTo) range.$lte = new Date(`${dateTo}T23:59:59.999+05:30`);
+      const range: Prisma.DateTimeNullableFilter = {};
+      if (dateFrom) range.gte = new Date(`${dateFrom}T00:00:00.000+05:30`);
+      if (dateTo) range.lte = new Date(`${dateTo}T23:59:59.999+05:30`);
       conditions.push({ delivered_at: range });
     } else if (view === "returned") {
-      const range: Record<string, Date> = {};
-      if (dateFrom) range.$gte = new Date(`${dateFrom}T00:00:00.000+05:30`);
-      if (dateTo) range.$lte = new Date(`${dateTo}T23:59:59.999+05:30`);
+      const range: Prisma.DateTimeNullableFilter = {};
+      if (dateFrom) range.gte = new Date(`${dateFrom}T00:00:00.000+05:30`);
+      if (dateTo) range.lte = new Date(`${dateTo}T23:59:59.999+05:30`);
       conditions.push({ returned_at: range });
     } else {
-      const range: Record<string, string> = {};
-      if (dateFrom) range.$gte = dateFrom;
-      if (dateTo) range.$lte = dateTo;
+      const range: Prisma.StringFilter = {};
+      if (dateFrom) range.gte = dateFrom;
+      if (dateTo) range.lte = dateTo;
       conditions.push({ order_date: range });
     }
   }
 
   if (orderDate) conditions.push({ order_date: orderDate });
   if (dispatchDate) conditions.push({ expected_dispatch_date: dispatchDate });
-  if (size) conditions.push({ size });
-  if (productCode) {
-    conditions.push({ product_code: new RegExp(escapeRegex(productCode.trim()), "i") });
+  if (size && ORDER_SIZES.includes(size as OrderSize)) {
+    conditions.push({ size: size as OrderSize });
   }
-  if (paymentStatus) conditions.push({ payment_status: paymentStatus });
-  if (paymentMethod) conditions.push({ payment_method: paymentMethod });
-  if (orderStatus) conditions.push({ order_status: orderStatus });
-  if (orderSource) conditions.push({ order_source: orderSource });
+  if (productCode) {
+    conditions.push({
+      product_code: { contains: productCode.trim(), mode: "insensitive" },
+    });
+  }
+  if (paymentStatus && VALID_PAYMENT_STATUSES.includes(paymentStatus as PaymentStatus)) {
+    conditions.push({ payment_status: paymentStatus as PaymentStatus });
+  }
+  if (paymentMethod && VALID_PAYMENT_METHODS.includes(paymentMethod as PaymentMethod)) {
+    conditions.push({ payment_method: paymentMethod as PaymentMethod });
+  }
+  if (orderStatus && ALL_ORDER_STATUSES.includes(orderStatus as OrderStatus)) {
+    conditions.push({ order_status: orderStatus as OrderStatus });
+  }
+  if (orderSource && VALID_ORDER_SOURCES.includes(orderSource as OrderSource)) {
+    conditions.push({ order_source: orderSource as OrderSource });
+  }
   if (courierId === "unassigned") {
     conditions.push({ courier_id: null });
   } else if (courierId) {
     conditions.push({ courier_id: courierId });
   }
 
-  const filter = conditions.length > 0 ? { $and: conditions } : {};
+  const where: Prisma.OrderWhereInput = conditions.length > 0 ? { AND: conditions } : {};
 
   const [docs, totalCount] = await Promise.all([
-    OrderModel.find(filter)
-      .sort({ created_at: sortDir })
-      .skip((page - 1) * pageSize)
-      .limit(pageSize)
-      .lean(),
-    OrderModel.countDocuments(filter),
+    prisma.order.findMany({
+      where,
+      include: { items: true },
+      orderBy: { created_at: sortDir },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.order.count({ where }),
   ]);
 
   const orders = docs.map((d) => serializeDoc<OrderRecord>(d));
 
   let returnMap: Record<string, unknown> = {};
   if (view === "returned" && orders.length > 0) {
-    const returns = await ReturnRecordModel.find({
-      order_id: { $in: orders.map((o) => o.id) },
-      is_active: true,
-    }).lean();
+    const returns = await prisma.returnRecord.findMany({
+      where: {
+        order_id: { in: orders.map((o) => o.id) },
+        is_active: true,
+      },
+    });
     returnMap = Object.fromEntries(
       returns.map((r) => [String(r.order_id), serializeDoc(r)])
     );
@@ -311,12 +348,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ order: createdOrder }, { status: 201 });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to create order";
-      if (msg.startsWith("DUPLICATE_ORDER_NUMBER:") || msg.includes("E11000")) {
+      const code = (err as { code?: string })?.code;
+      if (msg.startsWith("DUPLICATE_ORDER_NUMBER:") || code === "P2002") {
         const dupId = msg.startsWith("DUPLICATE_ORDER_NUMBER:")
           ? msg.split(":")[1]
           : v.order_number;
         return NextResponse.json(
-          { error: `Order ID "${dupId}" already exists. Enter a unique Order ID or leave blank to auto-generate.` },
+          {
+            error: `Order ID "${dupId}" already exists. Enter a unique Order ID or leave blank to auto-generate.`,
+          },
           { status: 409 }
         );
       }

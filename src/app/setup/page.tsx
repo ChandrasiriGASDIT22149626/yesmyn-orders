@@ -85,7 +85,7 @@ export default function SetupPage() {
             </div>
             <div>
               <h1 className="text-lg font-semibold text-zinc-950">
-                YESMYN · MongoDB Setup
+                YESMYN · PostgreSQL Setup
               </h1>
               <p className="text-xs text-zinc-500">
                 Verify database connectivity and create the initial Admin user.
@@ -108,7 +108,7 @@ export default function SetupPage() {
           <div className="flex items-center justify-between rounded-xl border border-zinc-200 px-4 py-3 text-sm">
             <div className="flex items-center gap-2.5">
               <Database className="h-4 w-4 text-zinc-500" />
-              <span>MongoDB Connection (`MONGODB_URI`)</span>
+              <span>PostgreSQL Connection (`DATABASE_URL`)</span>
             </div>
             {checking ? (
               <span className="inline-flex items-center gap-1 text-xs text-zinc-500">
@@ -134,9 +134,8 @@ export default function SetupPage() {
             <div className="font-semibold">Connection Error Details:</div>
             <p className="mt-1 font-mono break-all">{status.error}</p>
             <p className="mt-2 text-amber-800">
-              Tip: If using MongoDB Atlas, check <strong>Network Access</strong> in
-              Atlas and ensure your current IP (or <code>0.0.0.0/0</code>) is allowed,
-              and verify <code>MONGODB_URI</code> in <code>.env.local</code>.
+              Tip: If using Neon PostgreSQL, verify your <code>DATABASE_URL</code> in{" "}
+              <code>.env</code> and ensure SSL is enabled (<code>?sslmode=require</code>).
             </p>
           </div>
         )}

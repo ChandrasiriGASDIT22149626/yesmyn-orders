@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/db/mongodb";
-import { OrderModel } from "@/lib/db/models";
+import { connectToDatabase, prisma } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import { ACTIVE_PENDING_STATUSES } from "@/lib/constants";
 
@@ -13,21 +12,23 @@ export async function GET() {
   await connectToDatabase();
 
   const [grouped, totalAll, totalPending] = await Promise.all([
-    OrderModel.aggregate<{ _id: string; count: number }>([
-      { $group: { _id: "$order_status", count: { $sum: 1 } } },
-    ]),
-    OrderModel.countDocuments({}),
-    OrderModel.countDocuments({ order_status: { $in: ACTIVE_PENDING_STATUSES } }),
+    prisma.order.groupBy({
+      by: ["order_status"],
+      _count: { _all: true },
+    }),
+    prisma.order.count(),
+    prisma.order.count({
+      where: { order_status: { in: ACTIVE_PENDING_STATUSES } },
+    }),
   ]);
 
   const byStatus: Record<string, number> = {};
   for (const g of grouped) {
-    const key = String(g._id ?? "")
+    const key = String(g.order_status ?? "")
       .trim()
       .toUpperCase()
       .replace(/\s+/g, "_");
-    const normalized = key === "RETURN" ? "RETURNED" : key;
-    byStatus[normalized] = (byStatus[normalized] ?? 0) + g.count;
+    byStatus[key] = (byStatus[key] ?? 0) + g._count._all;
   }
 
   return NextResponse.json(

@@ -1,11 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import {
-  OrderModel,
-  ReturnRecordModel,
-  StaffActivityLogModel,
-  StaffUserModel,
-} from "@/lib/db/models";
+import type { Prisma } from "@prisma/client";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canViewReports } from "@/lib/auth/permissions";
 import {
@@ -13,7 +8,15 @@ import {
   getColomboDateString,
   getColomboDayBoundsUtc,
 } from "@/lib/utils/date";
-import type { OrderRecord, StaffActivityLog, StaffProfile } from "@/types/database";
+import type {
+  OrderRecord,
+  OrderSource,
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  StaffActivityLog,
+  StaffProfile,
+} from "@/types/database";
 
 export async function GET(request: NextRequest) {
   const auth = await requireApiStaff();
@@ -50,12 +53,15 @@ export async function GET(request: NextRequest) {
     const { endIso } = getColomboDayBoundsUtc(dateTo);
 
     const [profileDocs, logDocs] = await Promise.all([
-      StaffUserModel.find({}).select("full_name email role is_active").lean(),
-      StaffActivityLogModel.find({
-        created_at: { $gte: new Date(startIso), $lte: new Date(endIso) },
-      })
-        .sort({ created_at: -1 })
-        .lean(),
+      prisma.staffUser.findMany({
+        select: { id: true, full_name: true, email: true, role: true, is_active: true },
+      }),
+      prisma.staffActivityLog.findMany({
+        where: {
+          created_at: { gte: new Date(startIso), lte: new Date(endIso) },
+        },
+        orderBy: { created_at: "desc" },
+      }),
     ]);
 
     const profiles = profileDocs.map((p) =>
@@ -97,31 +103,35 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  const filter: Record<string, unknown> = {
-    order_date: { $gte: dateFrom, $lte: dateTo },
+  const where: Prisma.OrderWhereInput = {
+    order_date: { gte: dateFrom, lte: dateTo },
   };
-  if (orderSource) filter.order_source = orderSource;
-  if (courierId) filter.courier_id = courierId;
-  if (staffId) filter.created_by = staffId;
-  if (paymentMethod) filter.payment_method = paymentMethod;
-  if (paymentStatus) filter.payment_status = paymentStatus;
-  if (orderStatus) filter.order_status = orderStatus;
+  if (orderSource) where.order_source = orderSource as OrderSource;
+  if (courierId) where.courier_id = courierId;
+  if (staffId) where.created_by = staffId;
+  if (paymentMethod) where.payment_method = paymentMethod as PaymentMethod;
+  if (paymentStatus) where.payment_status = paymentStatus as PaymentStatus;
+  if (orderStatus) where.order_status = orderStatus as OrderStatus;
 
   if (reportType === "delivered_orders") {
-    filter.order_status = "DELIVERED";
+    where.order_status = "DELIVERED";
   } else if (reportType === "returned_orders") {
-    filter.order_status = "RETURNED";
+    where.order_status = "RETURNED";
   } else if (reportType === "unpaid_orders") {
-    filter.payment_status = {
-      $in: ["UNPAID", "PARTIALLY_PAID", "VERIFICATION_PENDING"],
+    where.payment_status = {
+      in: ["UNPAID", "PARTIALLY_PAID", "VERIFICATION_PENDING"],
     };
   } else if (reportType === "courier_dispatch") {
-    filter.order_status = {
-      $in: ["READY_TO_DISPATCH", "DISPATCHED", "DELIVERED"],
+    where.order_status = {
+      in: ["READY_TO_DISPATCH", "DISPATCHED", "DELIVERED"],
     };
   }
 
-  const orderDocs = await OrderModel.find(filter).sort({ created_at: -1 }).lean();
+  const orderDocs = await prisma.order.findMany({
+    where,
+    include: { items: true },
+    orderBy: { created_at: "desc" },
+  });
   const orders = orderDocs.map((o) => serializeDoc<OrderRecord>(o));
 
   if (reportType === "courier_performance") {
@@ -221,10 +231,12 @@ export async function GET(request: NextRequest) {
 
   let returnMap: Record<string, { return_reason: string; return_date: string; return_notes: string | null }> = {};
   if (reportType === "returned_orders" && orders.length > 0) {
-    const returns = await ReturnRecordModel.find({
-      order_id: { $in: orders.map((o) => o.id) },
-      is_active: true,
-    }).lean();
+    const returns = await prisma.returnRecord.findMany({
+      where: {
+        order_id: { in: orders.map((o) => o.id) },
+        is_active: true,
+      },
+    });
     returnMap = Object.fromEntries(
       returns.map((r) => [
         String(r.order_id),

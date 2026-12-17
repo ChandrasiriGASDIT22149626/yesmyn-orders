@@ -1,11 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import {
-  StaffActivityLogModel,
-  SystemSettingsModel,
-  WebsiteOrderImportModel,
-} from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { getOrCreateSystemSettings, requireApiStaff } from "@/lib/auth/session";
 import { canManageSettings } from "@/lib/auth/permissions";
 import type { WebsiteOrderImport } from "@/types/database";
@@ -27,7 +22,10 @@ export async function GET() {
   await connectToDatabase();
   const [settings, importDocs] = await Promise.all([
     getOrCreateSystemSettings(),
-    WebsiteOrderImportModel.find({}).sort({ created_at: -1 }).limit(30).lean(),
+    prisma.websiteOrderImport.findMany({
+      orderBy: { created_at: "desc" },
+      take: 30,
+    }),
   ]);
 
   return NextResponse.json({
@@ -62,29 +60,39 @@ export async function PATCH(request: NextRequest) {
 
   await connectToDatabase();
   const v = parsed.data;
-  const updated = await SystemSettingsModel.findByIdAndUpdate(
-    "singleton",
-    {
-      $set: {
-        business_name: v.business_name,
-        business_phone: v.business_phone || null,
-        business_address: v.business_address || null,
-        order_prefix: v.order_prefix.toUpperCase(),
-        default_delivery_fee: v.default_delivery_fee,
-        allow_supervisor_payment_confirm: v.allow_supervisor_payment_confirm,
-        website_integration_enabled: v.website_integration_enabled,
-        updated_by: auth.userId,
-      },
+  const updated = await prisma.systemSettings.upsert({
+    where: { id: 1 },
+    create: {
+      id: 1,
+      business_name: v.business_name,
+      business_phone: v.business_phone || null,
+      business_address: v.business_address || null,
+      order_prefix: v.order_prefix.toUpperCase(),
+      default_delivery_fee: v.default_delivery_fee,
+      allow_supervisor_payment_confirm: v.allow_supervisor_payment_confirm,
+      website_integration_enabled: v.website_integration_enabled,
+      updated_by: auth.userId,
     },
-    { upsert: true, new: true }
-  ).lean();
+    update: {
+      business_name: v.business_name,
+      business_phone: v.business_phone || null,
+      business_address: v.business_address || null,
+      order_prefix: v.order_prefix.toUpperCase(),
+      default_delivery_fee: v.default_delivery_fee,
+      allow_supervisor_payment_confirm: v.allow_supervisor_payment_confirm,
+      website_integration_enabled: v.website_integration_enabled,
+      updated_by: auth.userId,
+    },
+  });
 
-  await StaffActivityLogModel.create({
-    staff_id: auth.userId,
-    staff_name: auth.profile.full_name,
-    action_type: "SETTINGS_UPDATED",
-    entity_type: "settings",
-    description: `${auth.profile.full_name} updated YESMYN system settings`,
+  await prisma.staffActivityLog.create({
+    data: {
+      staff_id: auth.userId,
+      staff_name: auth.profile.full_name,
+      action_type: "SETTINGS_UPDATED",
+      entity_type: "settings",
+      description: `${auth.profile.full_name} updated YESMYN system settings`,
+    },
   });
 
   return NextResponse.json({

@@ -362,7 +362,7 @@ export function OrderForm({
             Order {createdOrder.order_number} Created
           </h2>
           <p className="mt-1 text-sm text-zinc-500">
-            Saved directly to MongoDB for {createdOrder.customer_name} (
+            Saved directly to PostgreSQL for {createdOrder.customer_name} (
             {createdOrder.customer_phone}).
           </p>
 

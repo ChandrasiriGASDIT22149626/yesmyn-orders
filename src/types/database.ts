@@ -266,3 +266,124 @@ export interface CourierExportBatch {
   exported_by: string | null;
   exported_at: string;
 }
+
+export type StockMovementType =
+  | "INITIAL"
+  | "MANUAL_ADD"
+  | "MANUAL_SET"
+  | "ORDER_ALLOCATE"
+  | "ORDER_RELEASE"
+  | "ADJUSTMENT";
+
+export type ProductionReqStatus =
+  | "OPEN"
+  | "PARTIALLY_ASSIGNED"
+  | "FULFILLED"
+  | "CANCELLED";
+
+export type JobSheetStatus = "PENDING" | "IN_PRODUCTION" | "COMPLETED";
+
+export interface StockItemRecord {
+  id: string;
+  style_code: string;
+  style_key: string;
+  product_name: string;
+  size: string;
+  size_key: string;
+  colour: string;
+  colour_key: string;
+  available_quantity: number;
+  allocated_quantity?: number;
+  shortage_quantity?: number;
+  notes: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StockMovementRecord {
+  id: string;
+  stock_item_id: string;
+  movement_type: StockMovementType;
+  quantity_delta: number;
+  previous_qty: number;
+  new_qty: number;
+  order_id: string | null;
+  order_number: string | null;
+  notes: string | null;
+  actor_id: string | null;
+  actor_name: string | null;
+  created_at: string;
+}
+
+export interface ProductionRequirementRecord {
+  id: string;
+  order_id: string;
+  order_item_id: string;
+  order_number: string;
+  product_name: string;
+  style_code: string;
+  style_key: string;
+  size: string;
+  size_key: string;
+  colour: string;
+  colour_key: string;
+  required_qty: number;
+  allocated_qty: number;
+  shortage_qty: number;
+  assigned_qty: number;
+  unassigned_qty: number;
+  status: ProductionReqStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProductionGroupedItem {
+  groupKey: string;
+  product_name: string;
+  style_code: string;
+  style_key: string;
+  size: string;
+  size_key: string;
+  colour: string;
+  colour_key: string;
+  total_required_qty: number;
+  total_allocated_qty: number;
+  total_shortage_qty: number;
+  total_assigned_qty: number;
+  total_unassigned_qty: number;
+  order_count: number;
+  order_numbers: string[];
+}
+
+export interface JobSheetItemRecord {
+  id: string;
+  job_sheet_id: string;
+  product_name: string;
+  style_code: string;
+  style_key: string;
+  size: string;
+  size_key: string;
+  colour: string;
+  colour_key: string;
+  quantity: number;
+  sort_order: number;
+}
+
+export interface JobSheetRecord {
+  id: string;
+  job_sheet_number: string;
+  generated_date: string;
+  total_quantity: number;
+  product_count: number;
+  status: JobSheetStatus;
+  prepared_by: string | null;
+  checked_by: string | null;
+  approved_by: string | null;
+  notes: string | null;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+  items?: JobSheetItemRecord[];
+}

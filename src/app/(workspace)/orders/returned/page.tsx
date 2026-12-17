@@ -1,7 +1,6 @@
 import React from "react";
 import { requireStaffPageSession } from "@/lib/auth/session";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CourierCompanyModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { ReturnedOrdersClient } from "@/components/orders/returned-orders-client";
 import type { CourierCompany } from "@/types/database";
 
@@ -17,7 +16,7 @@ export default async function ReturnedOrdersPage() {
   ]);
   await connectToDatabase();
 
-  const courierDocs = await CourierCompanyModel.find({}).sort({ name: 1 }).lean();
+  const courierDocs = await prisma.courierCompany.findMany({ orderBy: { name: "asc" } });
 
   return (
     <div className="space-y-6">

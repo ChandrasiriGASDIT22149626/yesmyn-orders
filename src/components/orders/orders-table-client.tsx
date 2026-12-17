@@ -743,7 +743,7 @@ export function OrdersTableClient({
       {/* Orders Table */}
       {loading ? (
         <Card className="p-12 text-center text-sm text-zinc-500">
-          Loading orders from MongoDB...
+          Loading orders from PostgreSQL...
         </Card>
       ) : orders.length === 0 ? (
         <EmptyState

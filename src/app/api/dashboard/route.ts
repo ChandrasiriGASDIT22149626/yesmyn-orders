@@ -1,10 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import {
-  OrderModel,
-  StaffActivityLogModel,
-  StaffUserModel,
-} from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import {
   getColomboDateOffset,
@@ -60,28 +55,38 @@ export async function GET(request: NextRequest) {
 
   const [rangeDocs, snapshotDocs, sixMonthDocs, staffDocs, activityDocs] =
     await Promise.all([
-      OrderModel.find({
-        order_date: { $gte: dateFrom, $lte: dateTo },
-      })
-        .sort({ order_date: 1 })
-        .lean(),
-      OrderModel.find({})
-        .select(
-          "order_status payment_status order_date expected_dispatch_date grand_total outstanding_balance"
-        )
-        .lean(),
-      OrderModel.find({
-        order_date: { $gte: sixMonthsAgo, $lte: todayColombo },
-      })
-        .select("order_date order_status")
-        .lean(),
-      StaffUserModel.find({}).select("full_name role is_active").lean(),
-      StaffActivityLogModel.find({
-        created_at: { $gte: new Date(rangeStartIso), $lte: new Date(rangeEndIso) },
-      })
-        .sort({ created_at: -1 })
-        .limit(500)
-        .lean(),
+      prisma.order.findMany({
+        where: {
+          order_date: { gte: dateFrom, lte: dateTo },
+        },
+        orderBy: { order_date: "asc" },
+      }),
+      prisma.order.findMany({
+        select: {
+          order_status: true,
+          payment_status: true,
+          order_date: true,
+          expected_dispatch_date: true,
+          grand_total: true,
+          outstanding_balance: true,
+        },
+      }),
+      prisma.order.findMany({
+        where: {
+          order_date: { gte: sixMonthsAgo, lte: todayColombo },
+        },
+        select: { order_date: true, order_status: true },
+      }),
+      prisma.staffUser.findMany({
+        select: { id: true, full_name: true, role: true, is_active: true },
+      }),
+      prisma.staffActivityLog.findMany({
+        where: {
+          created_at: { gte: new Date(rangeStartIso), lte: new Date(rangeEndIso) },
+        },
+        orderBy: { created_at: "desc" },
+        take: 500,
+      }),
     ]);
 
   const rangeOrders = rangeDocs.map((d) => serializeDoc<OrderRecord>(d));

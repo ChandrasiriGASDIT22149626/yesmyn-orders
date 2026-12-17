@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/db/mongodb";
-import { OrderModel } from "@/lib/db/models";
+import { connectToDatabase, prisma } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 
 export async function GET() {
@@ -8,11 +7,11 @@ export async function GET() {
   if (!auth.ok) return auth.response;
 
   await connectToDatabase();
-  const rows = await OrderModel.find({})
-    .sort({ created_at: -1 })
-    .limit(200)
-    .select("product_code product_name")
-    .lean();
+  const rows = await prisma.order.findMany({
+    orderBy: { created_at: "desc" },
+    take: 200,
+    select: { product_code: true, product_name: true },
+  });
 
   const seen = new Map<string, string | null>();
   for (const row of rows) {

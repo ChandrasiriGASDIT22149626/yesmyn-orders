@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CourierExportBatchModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { recordCourierExportTx } from "@/lib/db/services";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canExportCourierSheets } from "@/lib/auth/permissions";
@@ -19,10 +18,10 @@ export async function GET() {
   if (!auth.ok) return auth.response;
 
   await connectToDatabase();
-  const docs = await CourierExportBatchModel.find({})
-    .sort({ exported_at: -1 })
-    .limit(20)
-    .lean();
+  const docs = await prisma.courierExportBatch.findMany({
+    orderBy: { exported_at: "desc" },
+    take: 20,
+  });
 
   return NextResponse.json({
     batches: docs.map((b) => {

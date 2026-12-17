@@ -1,8 +1,12 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { NextResponse } from "next/server";
-import { connectToDatabase, getMongoConfig, serializeDoc } from "@/lib/db/mongodb";
-import { StaffUserModel, SystemSettingsModel } from "@/lib/db/models";
+import {
+  connectToDatabase,
+  getDatabaseConfig,
+  prisma,
+  serializeDoc,
+} from "@/lib/db/prisma";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth/jwt";
 import { getDefaultHomeRoute } from "@/lib/auth/permissions";
 import type { StaffProfile, StaffRole, SystemSettings } from "@/types/database";
@@ -30,22 +34,20 @@ const DEFAULT_SETTINGS: SystemSettings = {
 
 export async function getOrCreateSystemSettings(): Promise<SystemSettings> {
   await connectToDatabase();
-  const doc = await SystemSettingsModel.findByIdAndUpdate(
-    "singleton",
-    {
-      $setOnInsert: {
-        _id: "singleton",
-        business_name: "YESMYN",
-        currency_code: "LKR",
-        timezone: "Asia/Colombo",
-        order_prefix: "YES-",
-        default_delivery_fee: 350,
-        allow_supervisor_payment_confirm: true,
-        website_integration_enabled: true,
-      },
+  const doc = await prisma.systemSettings.upsert({
+    where: { id: 1 },
+    update: {},
+    create: {
+      id: 1,
+      business_name: "YESMYN",
+      currency_code: "LKR",
+      timezone: "Asia/Colombo",
+      order_prefix: "YES-",
+      default_delivery_fee: 350,
+      allow_supervisor_payment_confirm: true,
+      website_integration_enabled: true,
     },
-    { upsert: true, new: true }
-  ).lean();
+  });
 
   if (!doc) return DEFAULT_SETTINGS;
   return {
@@ -56,7 +58,7 @@ export async function getOrCreateSystemSettings(): Promise<SystemSettings> {
 }
 
 export async function getAuthenticatedStaff(): Promise<AuthenticatedStaffContext | null> {
-  if (!getMongoConfig().isConfigured) return null;
+  if (!getDatabaseConfig().isConfigured) return null;
 
   const cookieStore = await cookies();
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
@@ -66,7 +68,9 @@ export async function getAuthenticatedStaff(): Promise<AuthenticatedStaffContext
   if (!jwt) return null;
 
   await connectToDatabase();
-  const userDoc = await StaffUserModel.findById(jwt.sub).lean();
+  const userDoc = await prisma.staffUser.findUnique({
+    where: { id: jwt.sub },
+  });
   if (!userDoc) return null;
 
   const profile = serializeDoc<StaffProfile>(userDoc);
@@ -82,12 +86,12 @@ export async function getAuthenticatedStaff(): Promise<AuthenticatedStaffContext
 export async function requireStaffPageSession(
   allowedRoles?: StaffRole[]
 ): Promise<AuthenticatedStaffContext> {
-  if (!getMongoConfig().isConfigured) {
+  if (!getDatabaseConfig().isConfigured) {
     redirect("/setup");
   }
 
   await connectToDatabase();
-  const staffCount = await StaffUserModel.countDocuments();
+  const staffCount = await prisma.staffUser.count();
   if (staffCount === 0) {
     redirect("/setup");
   }
@@ -117,11 +121,11 @@ export async function requireApiStaff(allowedRoles?: StaffRole[]): Promise<
     }
   | { ok: false; response: NextResponse }
 > {
-  if (!getMongoConfig().isConfigured) {
+  if (!getDatabaseConfig().isConfigured) {
     return {
       ok: false,
       response: NextResponse.json(
-        { error: "MONGODB_URI is not configured on the server." },
+        { error: "DATABASE_URL is not configured on the server." },
         { status: 503 }
       ),
     };

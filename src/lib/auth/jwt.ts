@@ -11,7 +11,7 @@ export interface SessionJwtPayload {
 }
 
 function getJwtSecretBytes(): Uint8Array {
-  const secret = process.env.AUTH_SECRET || process.env.MONGODB_URI || "";
+  const secret = process.env.AUTH_SECRET || process.env.DATABASE_URL || "";
   if (!secret || secret.length < 16) {
     throw new Error("AUTH_SECRET must be set (at least 16 characters).");
   }

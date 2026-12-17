@@ -2,8 +2,7 @@ import React from "react";
 import Link from "next/link";
 import { FileSpreadsheet, Plus } from "lucide-react";
 import { requireStaffPageSession } from "@/lib/auth/session";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CourierCompanyModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { canCreateOrders } from "@/lib/auth/permissions";
 import { OrdersTableClient } from "@/components/orders/orders-table-client";
 import type { CourierCompany } from "@/types/database";
@@ -14,7 +13,7 @@ export default async function ProcessingOrdersPage() {
   const { profile, settings } = await requireStaffPageSession();
   await connectToDatabase();
 
-  const courierDocs = await CourierCompanyModel.find({}).sort({ name: 1 }).lean();
+  const courierDocs = await prisma.courierCompany.findMany({ orderBy: { name: "asc" } });
 
   return (
     <div className="space-y-6">

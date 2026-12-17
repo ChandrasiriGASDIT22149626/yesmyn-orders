@@ -71,7 +71,7 @@ export default function LoginPage() {
 
         {needsBootstrap && (
           <div className="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
-            <div className="font-semibold">MongoDB Connected · First-Time Setup Ready</div>
+            <div className="font-semibold">PostgreSQL Connected · First-Time Setup Ready</div>
             <p className="mt-1 text-emerald-800">
               No staff accounts exist in your database yet. Create your Admin account first.
             </p>

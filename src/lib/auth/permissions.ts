@@ -8,7 +8,11 @@ export type AppRouteKey =
   | "processing_orders"
   | "delivered_orders"
   | "returned_orders"
-  | "todays_orders";
+  | "todays_orders"
+  | "stock_overview"
+  | "manage_stock"
+  | "production_required"
+  | "job_sheets";
 
 export const ROLE_NAV_ACCESS: Record<StaffRole, AppRouteKey[]> = {
   admin: [
@@ -20,6 +24,10 @@ export const ROLE_NAV_ACCESS: Record<StaffRole, AppRouteKey[]> = {
     "delivered_orders",
     "returned_orders",
     "todays_orders",
+    "stock_overview",
+    "manage_stock",
+    "production_required",
+    "job_sheets",
   ],
   supervisor: [
     "dashboard",
@@ -30,6 +38,10 @@ export const ROLE_NAV_ACCESS: Record<StaffRole, AppRouteKey[]> = {
     "delivered_orders",
     "returned_orders",
     "todays_orders",
+    "stock_overview",
+    "manage_stock",
+    "production_required",
+    "job_sheets",
   ],
   order_staff: [
     "new_order",
@@ -39,6 +51,10 @@ export const ROLE_NAV_ACCESS: Record<StaffRole, AppRouteKey[]> = {
     "delivered_orders",
     "returned_orders",
     "todays_orders",
+    "stock_overview",
+    "manage_stock",
+    "production_required",
+    "job_sheets",
   ],
   dispatch_staff: [
     "all_orders",
@@ -47,6 +63,8 @@ export const ROLE_NAV_ACCESS: Record<StaffRole, AppRouteKey[]> = {
     "delivered_orders",
     "returned_orders",
     "todays_orders",
+    "stock_overview",
+    "job_sheets",
   ],
   delivery_manager: [
     "all_orders",
@@ -82,6 +100,14 @@ export function canEditOrderDetails(role: StaffRole): boolean {
 }
 
 export function canDeleteOrders(role: StaffRole): boolean {
+  return role === "admin" || role === "supervisor" || role === "order_staff";
+}
+
+export function canManageStock(role: StaffRole): boolean {
+  return role === "admin" || role === "supervisor" || role === "order_staff";
+}
+
+export function canManageJobSheets(role: StaffRole): boolean {
   return role === "admin" || role === "supervisor" || role === "order_staff";
 }
 

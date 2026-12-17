@@ -5,6 +5,16 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+:root {
+  --xmas-green: #123D32;
+  --xmas-forest: #174B3B;
+  --xmas-dark: #0B2922;
+  --xmas-gold: #C6A45B;
+  --xmas-snow: #F5F5F0;
+  --xmas-red: #B83A42;
+  --xmas-bg: #FAFAF8;
+}
+
 @layer base {
   html,
   body {
@@ -44,4 +54,238 @@
 
 .animate-fade-slide-up {
   animation: fadeSlideUp 0.2s ease-out both;
+}
+
+/* ============================================================================
+   Lightweight Pure-CSS Snowfall Animation
+   ============================================================================ */
+@keyframes yesmynSnowFall {
+  0% {
+    transform: translate3d(0, -10vh, 0);
+  }
+  25% {
+    transform: translate3d(calc(var(--snow-drift, 16px) * 0.5), 25vh, 0);
+  }
+  50% {
+    transform: translate3d(calc(var(--snow-drift, 16px) * -0.4), 55vh, 0);
+  }
+  75% {
+    transform: translate3d(calc(var(--snow-drift, 16px) * 0.7), 82vh, 0);
+  }
+  100% {
+    transform: translate3d(0, 110vh, 0);
+  }
+}
+
+.yesmyn-snowflake {
+  position: absolute;
+  top: -12px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, #ffffff 35%, rgba(245, 245, 240, 0.7) 100%);
+  box-shadow: 0 0 6px rgba(198, 164, 91, 0.22), 0 0 4px rgba(255, 255, 255, 0.9);
+  animation-name: yesmynSnowFall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .yesmyn-snowfall,
+  .yesmyn-snowflake {
+    display: none !important;
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+   Premium Christmas Design System (Active when html[data-christmas="on"])
+   ============================================================================ */
+html[data-christmas="on"] body,
+html[data-christmas="on"] .ym-app-shell {
+  background-color: var(--xmas-bg);
+  background-image:
+    radial-gradient(circle at 18% 0%, rgba(198, 164, 91, 0.08) 0%, transparent 42%),
+    radial-gradient(circle at 88% 4%, rgba(18, 61, 50, 0.05) 0%, transparent 38%);
+}
+
+html[data-christmas="on"] .ym-header {
+  background-color: rgba(250, 250, 248, 0.92);
+  border-bottom-color: rgba(198, 164, 91, 0.32);
+}
+
+html[data-christmas="on"] .ym-sidebar {
+  background: linear-gradient(180deg, var(--xmas-green) 0%, var(--xmas-dark) 100%);
+  border-right-color: rgba(198, 164, 91, 0.28);
+  color: var(--xmas-snow);
+}
+
+html[data-christmas="on"] .ym-sidebar-header {
+  border-bottom-color: rgba(198, 164, 91, 0.22);
+}
+
+html[data-christmas="on"] .ym-sidebar-brand-badge {
+  background-color: var(--xmas-gold);
+  color: var(--xmas-dark);
+}
+
+html[data-christmas="on"] .ym-sidebar-brand-title {
+  color: var(--xmas-snow);
+}
+
+html[data-christmas="on"] .ym-sidebar-brand-sub {
+  color: rgba(198, 164, 91, 0.85);
+}
+
+html[data-christmas="on"] .ym-sidebar-link {
+  color: rgba(245, 245, 240, 0.82);
+}
+
+html[data-christmas="on"] .ym-sidebar-link:hover {
+  background-color: rgba(23, 75, 59, 0.85);
+  color: var(--xmas-snow);
+}
+
+html[data-christmas="on"] .ym-sidebar-link svg {
+  color: rgba(198, 164, 91, 0.8);
+}
+
+html[data-christmas="on"] .ym-sidebar-link-active {
+  background-color: var(--xmas-forest);
+  color: var(--xmas-snow);
+  border: 1px solid rgba(198, 164, 91, 0.48);
+  box-shadow: 0 2px 10px -3px rgba(0, 0, 0, 0.35);
+}
+
+html[data-christmas="on"] .ym-sidebar-link-active svg {
+  color: var(--xmas-gold);
+}
+
+html[data-christmas="on"] .ym-sidebar-badge {
+  background-color: rgba(11, 41, 34, 0.75);
+  color: var(--xmas-snow);
+  border: 1px solid rgba(198, 164, 91, 0.3);
+}
+
+html[data-christmas="on"] .ym-sidebar-badge-active {
+  background-color: var(--xmas-gold);
+  color: var(--xmas-dark);
+}
+
+html[data-christmas="on"] .ym-sidebar-section-btn {
+  color: rgba(198, 164, 91, 0.92);
+}
+
+html[data-christmas="on"] .ym-sidebar-section-btn:hover {
+  background-color: rgba(23, 75, 59, 0.6);
+  color: var(--xmas-snow);
+}
+
+html[data-christmas="on"] .ym-sidebar-footer {
+  border-top-color: rgba(198, 164, 91, 0.22);
+}
+
+html[data-christmas="on"] .ym-sidebar-profile {
+  background-color: rgba(11, 41, 34, 0.65);
+  border: 1px solid rgba(198, 164, 91, 0.2);
+}
+
+html[data-christmas="on"] .ym-sidebar-profile-name {
+  color: var(--xmas-snow);
+}
+
+html[data-christmas="on"] .ym-sidebar-profile-role {
+  color: rgba(245, 245, 240, 0.72);
+}
+
+html[data-christmas="on"] .ym-sidebar-signout {
+  color: rgba(245, 245, 240, 0.8);
+}
+
+html[data-christmas="on"] .ym-sidebar-signout:hover {
+  background-color: rgba(184, 58, 66, 0.22);
+  color: #fecdd3;
+}
+
+html[data-christmas="on"] .ym-card {
+  border-color: rgba(198, 164, 91, 0.26);
+  box-shadow:
+    0 1px 2px rgba(11, 41, 34, 0.04),
+    0 6px 18px -12px rgba(18, 61, 50, 0.1);
+}
+
+/* Primary action buttons and active pills across workspace */
+html[data-christmas="on"] main button.bg-zinc-950,
+html[data-christmas="on"] main a.bg-zinc-950,
+html[data-christmas="on"] header a.bg-zinc-950,
+html[data-christmas="on"] div[role="dialog"] button.bg-zinc-950 {
+  background-color: var(--xmas-green);
+  color: var(--xmas-snow);
+  border-color: var(--xmas-green);
+  box-shadow: 0 2px 8px -2px rgba(18, 61, 50, 0.28);
+  transition: background-color 180ms ease, transform 160ms ease, box-shadow 180ms ease;
+}
+
+html[data-christmas="on"] main button.bg-zinc-950:hover,
+html[data-christmas="on"] main a.bg-zinc-950:hover,
+html[data-christmas="on"] header a.bg-zinc-950:hover,
+html[data-christmas="on"] div[role="dialog"] button.bg-zinc-950:hover {
+  background-color: var(--xmas-forest);
+}
+
+/* Consistent tables & hover polish across all pages */
+html[data-christmas="on"] main table thead tr {
+  background-color: rgba(245, 245, 240, 0.85);
+  border-bottom-color: rgba(198, 164, 91, 0.28);
+}
+
+html[data-christmas="on"] main table thead th {
+  color: var(--xmas-green);
+}
+
+html[data-christmas="on"] main table tbody tr:hover {
+  background-color: rgba(245, 245, 240, 0.55);
+}
+
+/* Consistent form inputs focus state */
+html[data-christmas="on"] main input:focus,
+html[data-christmas="on"] main select:focus,
+html[data-christmas="on"] main textarea:focus,
+html[data-christmas="on"] div[role="dialog"] input:focus,
+html[data-christmas="on"] div[role="dialog"] select:focus,
+html[data-christmas="on"] div[role="dialog"] textarea:focus {
+  border-color: var(--xmas-green);
+  box-shadow: 0 0 0 3px rgba(198, 164, 91, 0.18);
+}
+
+/* ============================================================================
+   A4 Portrait Print & PDF Exclusions (Never print Christmas effects)
+   ============================================================================ */
+@page {
+  size: A4 portrait;
+  margin: 15mm;
+}
+
+@media print {
+  html,
+  html[data-christmas="on"],
+  body,
+  html[data-christmas="on"] body,
+  .ym-app-shell {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #000000 !important;
+  }
+
+  .yesmyn-snowfall,
+  .yesmyn-snowflake,
+  .christmas-only,
+  aside,
+  header {
+    display: none !important;
+  }
+
+  .ym-card {
+    border-color: #000000 !important;
+    box-shadow: none !important;
+  }
 }

@@ -1,8 +1,12 @@
 import bcrypt from "bcryptjs";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { connectToDatabase, getMongoConfig, serializeDoc } from "@/lib/db/mongodb";
-import { StaffUserModel } from "@/lib/db/models";
+import {
+  connectToDatabase,
+  getDatabaseConfig,
+  prisma,
+  serializeDoc,
+} from "@/lib/db/prisma";
 import { SESSION_COOKIE_NAME, signSessionToken } from "@/lib/auth/jwt";
 import type { StaffProfile, StaffRole } from "@/types/database";
 
@@ -12,9 +16,9 @@ const loginSchema = z.object({
 });
 
 export async function POST(request: NextRequest) {
-  if (!getMongoConfig().isConfigured) {
+  if (!getDatabaseConfig().isConfigured) {
     return NextResponse.json(
-      { error: "Database is not configured. Check MONGODB_URI." },
+      { error: "Database is not configured. Check DATABASE_URL." },
       { status: 503 }
     );
   }
@@ -30,9 +34,9 @@ export async function POST(request: NextRequest) {
 
   await connectToDatabase();
 
-  const userDoc = await StaffUserModel.findOne({
-    email: parsed.data.email.toLowerCase(),
-  }).select("+password_hash");
+  const userDoc = await prisma.staffUser.findUnique({
+    where: { email: parsed.data.email.toLowerCase() },
+  });
 
   if (!userDoc) {
     return NextResponse.json(
@@ -56,16 +60,18 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  userDoc.last_login_at = new Date();
-  await userDoc.save();
-
-  const token = await signSessionToken({
-    sub: String(userDoc._id),
-    role: userDoc.role as StaffRole,
-    email: userDoc.email,
+  const updatedUser = await prisma.staffUser.update({
+    where: { id: userDoc.id },
+    data: { last_login_at: new Date() },
   });
 
-  const profile = serializeDoc<StaffProfile>(userDoc);
+  const token = await signSessionToken({
+    sub: updatedUser.id,
+    role: updatedUser.role as StaffRole,
+    email: updatedUser.email,
+  });
+
+  const profile = serializeDoc<StaffProfile>(updatedUser);
   const response = NextResponse.json({ user: profile });
 
   response.cookies.set(SESSION_COOKIE_NAME, token, {

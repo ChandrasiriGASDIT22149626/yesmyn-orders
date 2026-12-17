@@ -1,14 +1,7 @@
 import React from "react";
 import { notFound } from "next/navigation";
 import { requireStaffPageSession } from "@/lib/auth/session";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import {
-  CourierCompanyModel,
-  OrderModel,
-  OrderStatusHistoryModel,
-  PaymentTransactionModel,
-  ReturnRecordModel,
-} from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { OrderDetailClient } from "@/components/orders/order-detail-client";
 import type {
   CourierCompany,
@@ -33,7 +26,10 @@ export default async function OrderDetailPage({
   const { profile, settings } = await requireStaffPageSession();
   await connectToDatabase();
 
-  const orderDoc = await OrderModel.findById(id).lean();
+  const orderDoc = await prisma.order.findUnique({
+    where: { id },
+    include: { items: true },
+  });
   if (!orderDoc) {
     notFound();
   }
@@ -49,10 +45,21 @@ export default async function OrderDetailPage({
   }
 
   const [historyDocs, paymentDocs, returnDocs, courierDocs] = await Promise.all([
-    OrderStatusHistoryModel.find({ order_id: id }).sort({ changed_at: -1 }).lean(),
-    PaymentTransactionModel.find({ order_id: id }).sort({ transaction_date: -1 }).lean(),
-    ReturnRecordModel.find({ order_id: id }).sort({ created_at: -1 }).lean(),
-    CourierCompanyModel.find({}).sort({ name: 1 }).lean(),
+    prisma.orderStatusHistory.findMany({
+      where: { order_id: id },
+      orderBy: { changed_at: "desc" },
+    }),
+    prisma.paymentTransaction.findMany({
+      where: { order_id: id },
+      orderBy: { transaction_date: "desc" },
+    }),
+    prisma.returnRecord.findMany({
+      where: { order_id: id },
+      orderBy: { created_at: "desc" },
+    }),
+    prisma.courierCompany.findMany({
+      orderBy: { name: "asc" },
+    }),
   ]);
 
   const history: OrderStatusHistoryItem[] = historyDocs.map((h) => {

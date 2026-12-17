@@ -1,8 +1,8 @@
 import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { connectToDatabase, getMongoConfig } from "@/lib/db/mongodb";
-import { OrderModel, WebsiteOrderImportModel } from "@/lib/db/models";
+import { connectToDatabase, getDatabaseConfig, prisma } from "@/lib/db/prisma";
 import { createOrderTx } from "@/lib/db/services";
 import { getOrCreateSystemSettings } from "@/lib/auth/session";
 import { getColomboDateString } from "@/lib/utils/date";
@@ -83,9 +83,9 @@ function verifyWebhookAuth(request: NextRequest, rawBody: string, secret: string
 }
 
 export async function POST(request: NextRequest) {
-  if (!getMongoConfig().isConfigured) {
+  if (!getDatabaseConfig().isConfigured) {
     return NextResponse.json(
-      { error: "Server MongoDB configuration is incomplete." },
+      { error: "Server PostgreSQL configuration is incomplete." },
       { status: 503 }
     );
   }
@@ -127,15 +127,17 @@ export async function POST(request: NextRequest) {
       typeof parsedJson.external_order_id === "string"
         ? parsedJson.external_order_id
         : "unknown";
-    await WebsiteOrderImportModel.create({
-      order_source: "website",
-      external_order_id: extId,
-      payload_hash: payloadHash,
-      raw_payload: parsedJson,
-      import_status: "failed",
-      error_message: parsed.error.issues
-        .map((i) => `${i.path.join(".")}: ${i.message}`)
-        .join("; "),
+    await prisma.websiteOrderImport.create({
+      data: {
+        order_source: "website",
+        external_order_id: extId,
+        payload_hash: payloadHash,
+        raw_payload: parsedJson as Prisma.InputJsonValue,
+        import_status: "failed",
+        error_message: parsed.error.issues
+          .map((i) => `${i.path.join(".")}: ${i.message}`)
+          .join("; "),
+      },
     });
 
     return NextResponse.json(
@@ -147,29 +149,32 @@ export async function POST(request: NextRequest) {
   const data = parsed.data;
   const todayColombo = getColomboDateString();
 
-  const existingOrder = await OrderModel.findOne({
-    order_source: data.order_source,
-    external_order_id: data.external_order_id,
-  })
-    .select("_id order_number")
-    .lean<{ _id: string; order_number: string }>();
-
-  if (existingOrder) {
-    await WebsiteOrderImportModel.create({
+  const existingOrder = await prisma.order.findFirst({
+    where: {
       order_source: data.order_source,
       external_order_id: data.external_order_id,
-      payload_hash: payloadHash,
-      raw_payload: parsedJson,
-      import_status: "duplicate",
-      order_id: String(existingOrder._id),
-      error_message: "Duplicate external_order_id skipped safely",
+    },
+    select: { id: true, order_number: true },
+  });
+
+  if (existingOrder) {
+    await prisma.websiteOrderImport.create({
+      data: {
+        order_source: data.order_source,
+        external_order_id: data.external_order_id,
+        payload_hash: payloadHash,
+        raw_payload: parsedJson as Prisma.InputJsonValue,
+        import_status: "duplicate",
+        order_id: existingOrder.id,
+        error_message: "Duplicate external_order_id skipped safely",
+      },
     });
 
     return NextResponse.json(
       {
         status: "duplicate",
         message: "Order already imported; duplicate skipped.",
-        order_id: String(existingOrder._id),
+        order_id: existingOrder.id,
         order_number: existingOrder.order_number,
       },
       { status: 200 }
@@ -211,13 +216,15 @@ export async function POST(request: NextRequest) {
       bypass_role_check: true,
     });
 
-    await WebsiteOrderImportModel.create({
-      order_source: data.order_source,
-      external_order_id: data.external_order_id,
-      payload_hash: payloadHash,
-      raw_payload: parsedJson,
-      import_status: "imported",
-      order_id: createdOrder.id,
+    await prisma.websiteOrderImport.create({
+      data: {
+        order_source: data.order_source,
+        external_order_id: data.external_order_id,
+        payload_hash: payloadHash,
+        raw_payload: parsedJson as Prisma.InputJsonValue,
+        import_status: "imported",
+        order_id: createdOrder.id,
+      },
     });
 
     return NextResponse.json(
@@ -230,13 +237,15 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
   } catch (err) {
-    await WebsiteOrderImportModel.create({
-      order_source: data.order_source,
-      external_order_id: data.external_order_id,
-      payload_hash: payloadHash,
-      raw_payload: parsedJson,
-      import_status: "failed",
-      error_message: err instanceof Error ? err.message : "Unknown import error",
+    await prisma.websiteOrderImport.create({
+      data: {
+        order_source: data.order_source,
+        external_order_id: data.external_order_id,
+        payload_hash: payloadHash,
+        raw_payload: parsedJson as Prisma.InputJsonValue,
+        import_status: "failed",
+        error_message: err instanceof Error ? err.message : "Unknown import error",
+      },
     });
 
     return NextResponse.json(

@@ -1,8 +1,7 @@
 import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CustomerModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canCreateOrders } from "@/lib/auth/permissions";
 import type { CustomerAddress } from "@/types/database";
@@ -37,33 +36,35 @@ export async function POST(
   }
 
   await connectToDatabase();
-  const customerDoc = await CustomerModel.findById(id);
+  const customerDoc = await prisma.customer.findUnique({
+    where: { id },
+    include: { addresses: true },
+  });
   if (!customerDoc) {
     return NextResponse.json({ error: "Customer not found." }, { status: 404 });
   }
 
   const v = parsed.data;
-  if (v.is_default) {
-    for (const addr of customerDoc.addresses) {
-      addr.is_default = false;
+  const newAddress = await prisma.$transaction(async (tx) => {
+    if (v.is_default) {
+      await tx.customerAddress.updateMany({
+        where: { customer_id: id },
+        data: { is_default: false },
+      });
     }
-  }
 
-  const now = new Date();
-  const newAddress = {
-    id: crypto.randomUUID(),
-    customer_id: id,
-    label: v.label,
-    address_line: v.address_line,
-    city: v.city,
-    district: v.district,
-    is_default: v.is_default || customerDoc.addresses.length === 0,
-    created_at: now,
-    updated_at: now,
-  };
-
-  customerDoc.addresses.push(newAddress);
-  await customerDoc.save();
+    return tx.customerAddress.create({
+      data: {
+        id: crypto.randomUUID(),
+        customer_id: id,
+        label: v.label,
+        address_line: v.address_line,
+        city: v.city,
+        district: v.district,
+        is_default: v.is_default || customerDoc.addresses.length === 0,
+      },
+    });
+  });
 
   return NextResponse.json(
     { address: serializeDoc<CustomerAddress>(newAddress) },

@@ -14,12 +14,14 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
-  const mongoConfigured = Boolean(
-    process.env.MONGODB_URI &&
-      !process.env.MONGODB_URI.includes("username:password@cluster.mongodb.net")
+  const dbUrl = process.env.DATABASE_URL ?? "";
+  const dbConfigured = Boolean(
+    dbUrl &&
+      !dbUrl.includes("user:password@ep-example") &&
+      (dbUrl.startsWith("postgresql://") || dbUrl.startsWith("postgres://"))
   );
 
-  if (!mongoConfigured) {
+  if (!dbConfigured) {
     if (pathname !== "/setup" && !pathname.startsWith("/api/")) {
       return NextResponse.redirect(new URL("/setup", request.url));
     }

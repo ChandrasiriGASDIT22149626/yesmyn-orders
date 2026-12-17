@@ -2,8 +2,12 @@ import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { connectToDatabase, getMongoConfig, serializeDoc } from "@/lib/db/mongodb";
-import { StaffActivityLogModel, StaffUserModel } from "@/lib/db/models";
+import {
+  connectToDatabase,
+  getDatabaseConfig,
+  prisma,
+  serializeDoc,
+} from "@/lib/db/prisma";
 import { getOrCreateSystemSettings } from "@/lib/auth/session";
 import { SESSION_COOKIE_NAME, signSessionToken } from "@/lib/auth/jwt";
 import type { StaffProfile } from "@/types/database";
@@ -16,7 +20,7 @@ const bootstrapSchema = z.object({
 });
 
 export async function GET() {
-  const { isConfigured } = getMongoConfig();
+  const { isConfigured } = getDatabaseConfig();
   if (!isConfigured) {
     return NextResponse.json({
       isConfigured: false,
@@ -27,7 +31,7 @@ export async function GET() {
 
   try {
     await connectToDatabase();
-    const staffCount = await StaffUserModel.countDocuments();
+    const staffCount = await prisma.staffUser.count();
     return NextResponse.json({
       isConfigured: true,
       connected: true,
@@ -44,9 +48,9 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
-  if (!getMongoConfig().isConfigured) {
+  if (!getDatabaseConfig().isConfigured) {
     return NextResponse.json(
-      { error: "MONGODB_URI is not configured." },
+      { error: "DATABASE_URL is not configured." },
       { status: 503 }
     );
   }
@@ -54,7 +58,7 @@ export async function POST(request: NextRequest) {
   await connectToDatabase();
 
   // Security guard: permanently lock bootstrap once any staff account exists
-  const existingCount = await StaffUserModel.countDocuments();
+  const existingCount = await prisma.staffUser.count();
   if (existingCount > 0) {
     return NextResponse.json(
       { error: "Initial setup is already completed. Sign in as an Admin." },
@@ -75,26 +79,30 @@ export async function POST(request: NextRequest) {
   const passwordHash = await bcrypt.hash(v.password, 12);
   const adminId = crypto.randomUUID();
 
-  const adminUser = await StaffUserModel.create({
-    _id: adminId,
-    full_name: v.full_name,
-    email: v.email.toLowerCase(),
-    phone: v.phone?.trim() || null,
-    password_hash: passwordHash,
-    role: "admin",
-    is_active: true,
-    last_login_at: new Date(),
+  const adminUser = await prisma.staffUser.create({
+    data: {
+      id: adminId,
+      full_name: v.full_name,
+      email: v.email.toLowerCase(),
+      phone: v.phone?.trim() || null,
+      password_hash: passwordHash,
+      role: "admin",
+      is_active: true,
+      last_login_at: new Date(),
+    },
   });
 
   await getOrCreateSystemSettings();
 
-  await StaffActivityLogModel.create({
-    staff_id: adminId,
-    staff_name: adminUser.full_name,
-    action_type: "STAFF_CREATED",
-    entity_type: "staff",
-    entity_id: adminId,
-    description: `${adminUser.full_name} initialized YESMYN Admin account`,
+  await prisma.staffActivityLog.create({
+    data: {
+      staff_id: adminId,
+      staff_name: adminUser.full_name,
+      action_type: "STAFF_CREATED",
+      entity_type: "staff",
+      entity_id: adminId,
+      description: `${adminUser.full_name} initialized YESMYN Admin account`,
+    },
   });
 
   const token = await signSessionToken({

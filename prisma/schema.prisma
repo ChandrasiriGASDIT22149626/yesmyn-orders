@@ -1,0 +1,572 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum StaffRole {
+  admin
+  supervisor
+  order_staff
+  dispatch_staff
+  delivery_manager
+}
+
+enum OrderSource {
+  website
+  facebook
+  instagram
+  whatsapp
+  other
+}
+
+enum IntakeType {
+  manual
+  auto_import
+}
+
+enum OrderSize {
+  XS
+  S
+  M
+  L
+  XL
+  XXL
+  Custom
+}
+
+enum OrderStatus {
+  NEW
+  CONFIRMED
+  PROCESSING
+  READY_TO_DISPATCH
+  DISPATCHED
+  DELIVERED
+  RETURNED
+  CANCELLED
+  ON_HOLD
+  DELIVERY_FAILED
+}
+
+enum PaymentMethod {
+  COD
+  BANK_TRANSFER
+  CASH
+  OTHER
+}
+
+enum PaymentStatus {
+  PAID
+  UNPAID
+  PARTIALLY_PAID
+  VERIFICATION_PENDING
+  REFUNDED
+}
+
+enum TransactionType {
+  PAYMENT
+  REFUND
+  ADJUSTMENT
+}
+
+enum WebsiteImportStatus {
+  imported
+  duplicate
+  failed
+}
+
+enum StockMovementType {
+  INITIAL
+  MANUAL_ADD
+  MANUAL_SET
+  ORDER_ALLOCATE
+  ORDER_RELEASE
+  ADJUSTMENT
+}
+
+enum ProductionReqStatus {
+  OPEN
+  PARTIALLY_ASSIGNED
+  FULFILLED
+  CANCELLED
+}
+
+enum JobSheetStatus {
+  PENDING
+  IN_PRODUCTION
+  COMPLETED
+}
+
+model Counter {
+  id  String @id
+  seq Int    @default(0)
+
+  @@map("counters")
+}
+
+model StaffUser {
+  id            String    @id @default(uuid())
+  full_name     String
+  email         String    @unique
+  phone         String?
+  password_hash String
+  role          StaffRole @default(order_staff)
+  is_active     Boolean   @default(true)
+  last_login_at DateTime?
+  created_by    String?
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
+
+  activity_logs StaffActivityLog[]
+
+  @@index([role])
+  @@index([is_active])
+  @@map("staff_users")
+}
+
+model SystemSettings {
+  id                               Int      @id @default(1)
+  business_name                    String   @default("YESMYN")
+  business_phone                   String?
+  business_address                 String?
+  currency_code                    String   @default("LKR")
+  timezone                         String   @default("Asia/Colombo")
+  order_prefix                     String   @default("YES-")
+  default_delivery_fee             Float    @default(350)
+  allow_supervisor_payment_confirm Boolean  @default(true)
+  website_integration_enabled      Boolean  @default(true)
+  updated_by                       String?
+  updated_at                       DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+model CourierCompany {
+  id                 String   @id @default(uuid())
+  name               String   @unique
+  code               String   @unique
+  contact_number     String?
+  service_info       String?
+  is_active          Boolean  @default(true)
+  export_preferences Json     @default("{\"include_cod_column\":true,\"include_tracking_column\":true,\"include_notes_column\":false,\"sheet_title\":\"YESMYN COURIER DISPATCH\"}")
+  api_config         Json     @default("{\"enabled\":false,\"provider_type\":\"manual\",\"endpoint_url\":null}")
+  created_by         String?
+  created_at         DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  orders         Order[]
+  return_records ReturnRecord[]
+  export_batches CourierExportBatch[]
+
+  @@index([is_active])
+  @@map("courier_companies")
+}
+
+model Customer {
+  id                   String    @id @default(uuid())
+  full_name            String
+  phone                String    @unique
+  alt_phone            String?
+  email                String?
+  notes                String?
+  total_orders         Int       @default(0)
+  total_purchase_value Float     @default(0)
+  last_order_at        DateTime?
+  created_by           String?
+  created_at           DateTime  @default(now())
+  updated_at           DateTime  @updatedAt
+
+  addresses CustomerAddress[]
+  orders    Order[]
+
+  @@index([full_name])
+  @@map("customers")
+}
+
+model CustomerAddress {
+  id           String   @id @default(uuid())
+  customer_id  String
+  customer     Customer @relation(fields: [customer_id], references: [id], onDelete: Cascade)
+  label        String   @default("Primary")
+  address_line String
+  city         String
+  district     String
+  is_default   Boolean  @default(false)
+  created_at   DateTime @default(now())
+  updated_at   DateTime @updatedAt
+
+  orders Order[]
+
+  @@index([customer_id])
+  @@map("customer_addresses")
+}
+
+model Order {
+  id                        String           @id @default(uuid())
+  order_number              String           @unique
+  submission_token          String?          @unique
+  order_source              OrderSource      @default(whatsapp)
+  intake_type               IntakeType       @default(manual)
+  external_order_id         String?
+  customer_id               String
+  customer                  Customer         @relation(fields: [customer_id], references: [id], onDelete: Restrict)
+  customer_address_id       String?
+  customer_address          CustomerAddress? @relation(fields: [customer_address_id], references: [id], onDelete: SetNull)
+  customer_name             String
+  customer_phone            String
+  delivery_address          String
+  city                      String
+  district                  String
+  product_code              String
+  product_name              String?
+  size                      OrderSize
+  custom_size_details       String?
+  colour                    String?
+  quantity                  Int
+  product_subtotal          Float            @default(0)
+  discount                  Float            @default(0)
+  delivery_fee              Float            @default(0)
+  grand_total               Float            @default(0)
+  amount_paid               Float            @default(0)
+  outstanding_balance       Float            @default(0)
+  cod_collection_amount     Float            @default(0)
+  payment_method            PaymentMethod    @default(COD)
+  payment_status            PaymentStatus    @default(UNPAID)
+  payment_reference         String?
+  payment_proof_url         String?
+  payment_confirmation_date DateTime?
+  payment_confirmed_by      String?
+  order_status              OrderStatus      @default(NEW)
+  order_date                String
+  expected_dispatch_date    String
+  courier_id                String?
+  courier                   CourierCompany?  @relation(fields: [courier_id], references: [id], onDelete: SetNull)
+  courier_name              String?
+  tracking_number           String?
+  courier_reference_number  String?
+  dispatched_at             DateTime?
+  delivered_at              DateTime?
+  returned_at               DateTime?
+  cancelled_at              DateTime?
+  last_exported_at          DateTime?
+  export_count              Int              @default(0)
+  notes                     String?
+  created_by                String?
+  updated_by                String?
+  created_at                DateTime         @default(now())
+  updated_at                DateTime         @updatedAt
+
+  items                   OrderItem[]
+  status_history          OrderStatusHistory[]
+  payment_transactions    PaymentTransaction[]
+  return_records          ReturnRecord[]
+  activity_logs           StaffActivityLog[]
+  website_imports         WebsiteOrderImport[]
+  stock_allocations       StockAllocation[]
+  production_requirements ProductionRequirement[]
+
+  @@unique([order_source, external_order_id])
+  @@index([order_status])
+  @@index([payment_status])
+  @@index([order_date(sort: Desc)])
+  @@index([expected_dispatch_date])
+  @@index([courier_id])
+  @@index([customer_id])
+  @@index([customer_phone])
+  @@index([product_code])
+  @@index([created_at(sort: Desc)])
+  @@map("orders")
+}
+
+model OrderItem {
+  id           String    @id @default(uuid())
+  order_id     String
+  order        Order     @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  product_code String
+  product_name String
+  size         OrderSize
+  size_label   String?
+  colour       String?
+  quantity     Int
+  unit_price   Float     @default(0)
+  line_total   Float     @default(0)
+
+  stock_allocation       StockAllocation?
+  production_requirement ProductionRequirement?
+
+  @@index([order_id])
+  @@map("order_items")
+}
+
+model OrderStatusHistory {
+  id              String       @id @default(uuid())
+  order_id        String
+  order           Order        @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  previous_status OrderStatus?
+  new_status      OrderStatus
+  is_restore      Boolean      @default(false)
+  notes           String?
+  changed_by      String?
+  changed_by_name String?
+  changed_by_role String?
+  changed_at      DateTime     @default(now())
+
+  @@index([order_id, changed_at(sort: Desc)])
+  @@map("order_status_history")
+}
+
+model PaymentTransaction {
+  id                   String          @id @default(uuid())
+  order_id             String
+  order                Order           @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  amount               Float
+  transaction_type     TransactionType
+  payment_method       PaymentMethod
+  payment_status_after PaymentStatus
+  reference_number     String?
+  proof_url            String?
+  notes                String?
+  recorded_by          String?
+  recorded_by_name     String?
+  confirmed_by         String?
+  transaction_date     DateTime        @default(now())
+
+  @@index([order_id, transaction_date(sort: Desc)])
+  @@map("payment_transactions")
+}
+
+model ReturnRecord {
+  id            String          @id @default(uuid())
+  order_id      String
+  order         Order           @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  return_reason String
+  return_date   String
+  return_notes  String?
+  courier_id    String?
+  courier       CourierCompany? @relation(fields: [courier_id], references: [id], onDelete: SetNull)
+  courier_name  String?
+  is_active     Boolean         @default(true)
+  restored_at   DateTime?
+  restored_by   String?
+  recorded_by   String?
+  created_at    DateTime        @default(now())
+
+  @@index([order_id])
+  @@index([return_date(sort: Desc)])
+  @@index([is_active])
+  @@map("return_records")
+}
+
+model StaffActivityLog {
+  id           String     @id @default(uuid())
+  staff_id     String?
+  staff        StaffUser? @relation(fields: [staff_id], references: [id], onDelete: SetNull)
+  staff_name   String?
+  action_type  String
+  entity_type  String
+  entity_id    String?
+  order_id     String?
+  order        Order?     @relation(fields: [order_id], references: [id], onDelete: SetNull)
+  order_number String?
+  description  String
+  metadata     Json       @default("{}")
+  created_at   DateTime   @default(now())
+
+  @@index([staff_id, created_at(sort: Desc)])
+  @@index([action_type])
+  @@index([created_at(sort: Desc)])
+  @@map("staff_activity_logs")
+}
+
+model WebsiteOrderImport {
+  id                String              @id @default(uuid())
+  order_source      OrderSource         @default(website)
+  external_order_id String
+  payload_hash      String
+  raw_payload       Json
+  import_status     WebsiteImportStatus
+  order_id          String?
+  order             Order?              @relation(fields: [order_id], references: [id], onDelete: SetNull)
+  error_message     String?
+  created_at        DateTime            @default(now())
+
+  @@index([order_source, external_order_id])
+  @@index([created_at(sort: Desc)])
+  @@map("website_order_imports")
+}
+
+model CourierExportBatch {
+  id               String          @id @default(uuid())
+  dispatch_date    String
+  courier_id       String?
+  courier          CourierCompany? @relation(fields: [courier_id], references: [id], onDelete: SetNull)
+  courier_name     String
+  file_name        String
+  order_count      Int
+  order_ids        String[]
+  exported_by      String?
+  exported_by_name String?
+  exported_at      DateTime        @default(now())
+
+  @@index([dispatch_date(sort: Desc)])
+  @@index([exported_at(sort: Desc)])
+  @@map("courier_export_batches")
+}
+
+model StockItem {
+  id                 String   @id @default(uuid())
+  style_code         String
+  style_key          String
+  product_name       String
+  size               String
+  size_key           String
+  colour             String
+  colour_key         String
+  available_quantity Int      @default(0)
+  notes              String?
+  updated_by         String?
+  created_at         DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  movements   StockMovement[]
+  allocations StockAllocation[]
+
+  @@unique([style_key, size_key, colour_key])
+  @@index([style_key])
+  @@index([size_key])
+  @@index([colour_key])
+  @@map("stock_items")
+}
+
+model StockMovement {
+  id            String            @id @default(uuid())
+  stock_item_id String
+  stock_item    StockItem         @relation(fields: [stock_item_id], references: [id], onDelete: Cascade)
+  movement_type StockMovementType
+  quantity_delta Int
+  previous_qty  Int
+  new_qty       Int
+  order_id      String?
+  order_number  String?
+  notes         String?
+  actor_id      String?
+  actor_name    String?
+  created_at    DateTime          @default(now())
+
+  @@index([stock_item_id, created_at(sort: Desc)])
+  @@index([order_id])
+  @@map("stock_movements")
+}
+
+model StockAllocation {
+  id            String     @id @default(uuid())
+  order_id      String
+  order         Order      @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  order_item_id String     @unique
+  order_item    OrderItem  @relation(fields: [order_item_id], references: [id], onDelete: Cascade)
+  stock_item_id String?
+  stock_item    StockItem? @relation(fields: [stock_item_id], references: [id], onDelete: SetNull)
+  style_key     String
+  size_key      String
+  colour_key    String
+  allocated_qty Int        @default(0)
+  created_at    DateTime   @default(now())
+  updated_at    DateTime   @updatedAt
+
+  @@index([order_id])
+  @@index([stock_item_id])
+  @@index([style_key, size_key, colour_key])
+  @@map("stock_allocations")
+}
+
+model ProductionRequirement {
+  id            String              @id @default(uuid())
+  order_id      String
+  order         Order               @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  order_item_id String              @unique
+  order_item    OrderItem           @relation(fields: [order_item_id], references: [id], onDelete: Cascade)
+  order_number  String
+  product_name  String
+  style_code    String
+  style_key     String
+  size          String
+  size_key      String
+  colour        String
+  colour_key    String
+  required_qty  Int
+  allocated_qty Int                 @default(0)
+  shortage_qty  Int                 @default(0)
+  assigned_qty  Int                 @default(0)
+  unassigned_qty Int                @default(0)
+  status        ProductionReqStatus @default(OPEN)
+  created_at    DateTime            @default(now())
+  updated_at    DateTime            @updatedAt
+
+  job_sheet_allocations JobSheetRequirementAllocation[]
+
+  @@index([order_id])
+  @@index([style_key, size_key, colour_key])
+  @@index([unassigned_qty])
+  @@index([status])
+  @@map("production_requirements")
+}
+
+model JobSheet {
+  id               String         @id @default(uuid())
+  job_sheet_number String         @unique
+  generated_date   String
+  total_quantity   Int            @default(0)
+  product_count    Int            @default(0)
+  status           JobSheetStatus @default(PENDING)
+  prepared_by      String?
+  checked_by       String?
+  approved_by      String?
+  notes            String?
+  created_by       String?
+  updated_by       String?
+  created_at       DateTime       @default(now())
+  updated_at       DateTime       @updatedAt
+
+  items JobSheetItem[]
+
+  @@index([generated_date(sort: Desc)])
+  @@index([status])
+  @@index([created_at(sort: Desc)])
+  @@map("job_sheets")
+}
+
+model JobSheetItem {
+  id           String   @id @default(uuid())
+  job_sheet_id String
+  job_sheet    JobSheet @relation(fields: [job_sheet_id], references: [id], onDelete: Cascade)
+  product_name String
+  style_code   String
+  style_key    String
+  size         String
+  size_key     String
+  colour       String
+  colour_key   String
+  quantity     Int
+  sort_order   Int      @default(0)
+
+  allocations JobSheetRequirementAllocation[]
+
+  @@index([job_sheet_id])
+  @@map("job_sheet_items")
+}
+
+model JobSheetRequirementAllocation {
+  id                        String                @id @default(uuid())
+  job_sheet_item_id         String
+  job_sheet_item            JobSheetItem          @relation(fields: [job_sheet_item_id], references: [id], onDelete: Cascade)
+  production_requirement_id String
+  production_requirement    ProductionRequirement @relation(fields: [production_requirement_id], references: [id], onDelete: Cascade)
+  quantity                  Int
+
+  @@index([job_sheet_item_id])
+  @@index([production_requirement_id])
+  @@map("job_sheet_requirement_allocations")
+}

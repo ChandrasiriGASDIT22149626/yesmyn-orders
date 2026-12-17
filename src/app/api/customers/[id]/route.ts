@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CustomerModel, OrderModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canCreateOrders } from "@/lib/auth/permissions";
 import type { Customer, OrderRecord } from "@/types/database";
@@ -24,8 +24,16 @@ export async function GET(
   await connectToDatabase();
 
   const [customerDoc, orderDocs] = await Promise.all([
-    CustomerModel.findById(id).lean(),
-    OrderModel.find({ customer_id: id }).sort({ created_at: -1 }).limit(50).lean(),
+    prisma.customer.findUnique({
+      where: { id },
+      include: { addresses: true },
+    }),
+    prisma.order.findMany({
+      where: { customer_id: id },
+      include: { items: true },
+      orderBy: { created_at: "desc" },
+      take: 50,
+    }),
   ]);
 
   if (!customerDoc) {
@@ -57,21 +65,22 @@ export async function PATCH(
   }
 
   await connectToDatabase();
-  const updateFields: Record<string, unknown> = {};
+  const existing = await prisma.customer.findUnique({ where: { id } });
+  if (!existing) {
+    return NextResponse.json({ error: "Customer not found." }, { status: 404 });
+  }
+
+  const updateFields: Prisma.CustomerUpdateInput = {};
   if (parsed.data.full_name) updateFields.full_name = parsed.data.full_name;
   if (parsed.data.alt_phone !== undefined) updateFields.alt_phone = parsed.data.alt_phone;
   if (parsed.data.email !== undefined) updateFields.email = parsed.data.email || null;
   if (parsed.data.notes !== undefined) updateFields.notes = parsed.data.notes;
 
-  const updated = await CustomerModel.findByIdAndUpdate(
-    id,
-    { $set: updateFields },
-    { new: true }
-  ).lean();
-
-  if (!updated) {
-    return NextResponse.json({ error: "Customer not found." }, { status: 404 });
-  }
+  const updated = await prisma.customer.update({
+    where: { id },
+    data: updateFields,
+    include: { addresses: true },
+  });
 
   return NextResponse.json({ customer: serializeDoc<Customer>(updated) });
 }

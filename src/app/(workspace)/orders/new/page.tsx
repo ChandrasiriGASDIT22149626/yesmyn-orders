@@ -1,7 +1,6 @@
 import React from "react";
 import { requireStaffPageSession } from "@/lib/auth/session";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { CourierCompanyModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { AddOrderWorkspace } from "@/components/orders/add-order-workspace";
 import type { CourierCompany } from "@/types/database";
 
@@ -16,9 +15,10 @@ export default async function NewOrderPage({
   const sp = await searchParams;
   await connectToDatabase();
 
-  const courierDocs = await CourierCompanyModel.find({ is_active: true })
-    .sort({ name: 1 })
-    .lean();
+  const courierDocs = await prisma.courierCompany.findMany({
+    where: { is_active: true },
+    orderBy: { name: "asc" },
+  });
 
   return (
     <div className="space-y-6">

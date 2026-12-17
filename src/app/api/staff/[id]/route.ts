@@ -1,8 +1,8 @@
 import bcrypt from "bcryptjs";
 import { NextResponse, type NextRequest } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import { StaffActivityLogModel, StaffUserModel } from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canManageStaff } from "@/lib/auth/permissions";
 import type { StaffProfile } from "@/types/database";
@@ -53,32 +53,34 @@ export async function PATCH(
   }
 
   await connectToDatabase();
-  const updateFields: Record<string, unknown> = {};
+  const updateFields: Prisma.StaffUserUpdateInput = {};
   if (v.full_name !== undefined) updateFields.full_name = v.full_name;
   if (v.phone !== undefined) updateFields.phone = v.phone || null;
   if (v.role !== undefined) updateFields.role = v.role;
   if (v.is_active !== undefined) updateFields.is_active = v.is_active;
   if (v.password) updateFields.password_hash = await bcrypt.hash(v.password, 12);
 
-  const updatedDoc = await StaffUserModel.findByIdAndUpdate(
-    id,
-    { $set: updateFields },
-    { new: true }
-  ).lean();
-
-  if (!updatedDoc) {
+  const existing = await prisma.staffUser.findUnique({ where: { id } });
+  if (!existing) {
     return NextResponse.json({ error: "Staff user not found." }, { status: 404 });
   }
 
+  const updatedDoc = await prisma.staffUser.update({
+    where: { id },
+    data: updateFields,
+  });
+
   const updated = serializeDoc<StaffProfile>(updatedDoc);
 
-  await StaffActivityLogModel.create({
-    staff_id: auth.userId,
-    staff_name: auth.profile.full_name,
-    action_type: "STAFF_UPDATED",
-    entity_type: "staff",
-    entity_id: id,
-    description: `${auth.profile.full_name} updated staff account ${updated.full_name} (${updated.role}, active=${updated.is_active})`,
+  await prisma.staffActivityLog.create({
+    data: {
+      staff_id: auth.userId,
+      staff_name: auth.profile.full_name,
+      action_type: "STAFF_UPDATED",
+      entity_type: "staff",
+      entity_id: id,
+      description: `${auth.profile.full_name} updated staff account ${updated.full_name} (${updated.role}, active=${updated.is_active})`,
+    },
   });
 
   return NextResponse.json({ staff: updated });
@@ -104,18 +106,22 @@ export async function DELETE(
   }
 
   await connectToDatabase();
-  const target = await StaffUserModel.findByIdAndDelete(id).lean();
+  const target = await prisma.staffUser.findUnique({ where: { id } });
   if (!target) {
     return NextResponse.json({ error: "Staff user not found." }, { status: 404 });
   }
 
-  await StaffActivityLogModel.create({
-    staff_id: auth.userId,
-    staff_name: auth.profile.full_name,
-    action_type: "STAFF_UPDATED",
-    entity_type: "staff",
-    entity_id: id,
-    description: `${auth.profile.full_name} deleted staff account ${String((target as { full_name?: string }).full_name ?? id)}`,
+  await prisma.staffUser.delete({ where: { id } });
+
+  await prisma.staffActivityLog.create({
+    data: {
+      staff_id: auth.userId,
+      staff_name: auth.profile.full_name,
+      action_type: "STAFF_UPDATED",
+      entity_type: "staff",
+      entity_id: id,
+      description: `${auth.profile.full_name} deleted staff account ${target.full_name ?? id}`,
+    },
   });
 
   return NextResponse.json({ deleted: true });

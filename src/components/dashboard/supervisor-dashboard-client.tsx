@@ -34,6 +34,7 @@ import {
   getColomboDateString,
 } from "@/lib/utils/date";
 import { Card } from "@/components/ui/primitives";
+import { useChristmasTheme } from "@/components/theme/christmas-provider";
 import type { StaffActivityLog } from "@/types/database";
 
 interface DashboardPayload {
@@ -93,6 +94,8 @@ export function SupervisorDashboardClient() {
   const [customTo, setCustomTo] = useState(today);
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const { mounted, isChristmasActive } = useChristmasTheme();
+  const xmas = mounted && isChristmasActive;
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -304,12 +307,25 @@ export function SupervisorDashboardClient() {
         {kpiCards.map((kpi) => {
           const Icon = kpi.icon;
           return (
-            <Card key={kpi.label} className="p-4">
+            <Card
+              key={kpi.label}
+              className={`p-4 ${
+                xmas
+                  ? "bg-gradient-to-b from-white to-[#F5F5F0]/60 hover:border-[#C6A45B]/55"
+                  : ""
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-zinc-500">{kpi.label}</span>
-                <Icon className="h-4 w-4 text-zinc-400" />
+                <Icon
+                  className={`h-4 w-4 ${xmas ? "text-[#C6A45B]" : "text-zinc-400"}`}
+                />
               </div>
-              <div className="mt-2 text-2xl font-semibold tracking-tight text-zinc-950">
+              <div
+                className={`mt-2 text-2xl font-semibold tracking-tight ${
+                  xmas ? "text-[#123D32]" : "text-zinc-950"
+                }`}
+              >
                 {kpi.value}
               </div>
               <div className="mt-1 truncate text-[11px] text-zinc-400">{kpi.sub}</div>
@@ -335,8 +351,9 @@ export function SupervisorDashboardClient() {
                   type="monotone"
                   dataKey="orders"
                   name="Orders"
-                  stroke="#09090b"
-                  fill="#e4e4e7"
+                  stroke={xmas ? "#123D32" : "#09090b"}
+                  fill={xmas ? "#C6A45B" : "#e4e4e7"}
+                  fillOpacity={xmas ? 0.25 : 1}
                   strokeWidth={2}
                 />
               </AreaChart>
@@ -355,7 +372,12 @@ export function SupervisorDashboardClient() {
                 <XAxis dataKey="week" tick={{ fontSize: 11, fill: "#71717a" }} />
                 <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#71717a" }} />
                 <Tooltip />
-                <Bar dataKey="orders" name="Orders" fill="#18181b" radius={[6, 6, 0, 0]} />
+                <Bar
+                  dataKey="orders"
+                  name="Orders"
+                  fill={xmas ? "#174B3B" : "#18181b"}
+                  radius={[6, 6, 0, 0]}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -372,7 +394,12 @@ export function SupervisorDashboardClient() {
                 <XAxis dataKey="month" tick={{ fontSize: 11, fill: "#71717a" }} />
                 <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#71717a" }} />
                 <Tooltip />
-                <Bar dataKey="orders" name="Orders" fill="#52525b" radius={[6, 6, 0, 0]} />
+                <Bar
+                  dataKey="orders"
+                  name="Orders"
+                  fill={xmas ? "#C6A45B" : "#52525b"}
+                  radius={[6, 6, 0, 0]}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -394,8 +421,8 @@ export function SupervisorDashboardClient() {
                     outerRadius={72}
                     paddingAngle={4}
                   >
-                    <Cell fill="#059669" />
-                    <Cell fill="#e11d48" />
+                    <Cell fill={xmas ? "#174B3B" : "#059669"} />
+                    <Cell fill={xmas ? "#B83A42" : "#e11d48"} />
                   </Pie>
                   <Tooltip />
                   <Legend wrapperStyle={{ fontSize: 11 }} />
@@ -419,10 +446,10 @@ export function SupervisorDashboardClient() {
                     outerRadius={72}
                     paddingAngle={3}
                   >
-                    <Cell fill="#09090b" />
-                    <Cell fill="#a1a1aa" />
-                    <Cell fill="#d97706" />
-                    <Cell fill="#0284c7" />
+                    <Cell fill={xmas ? "#123D32" : "#09090b"} />
+                    <Cell fill={xmas ? "#C6A45B" : "#a1a1aa"} />
+                    <Cell fill={xmas ? "#174B3B" : "#d97706"} />
+                    <Cell fill={xmas ? "#B83A42" : "#0284c7"} />
                   </Pie>
                   <Tooltip />
                   <Legend wrapperStyle={{ fontSize: 11 }} />
@@ -448,7 +475,12 @@ export function SupervisorDashboardClient() {
                   tick={{ fontSize: 11, fill: "#18181b" }}
                 />
                 <Tooltip />
-                <Bar dataKey="orders" name="Orders" fill="#18181b" radius={[0, 6, 6, 0]} />
+                <Bar
+                  dataKey="orders"
+                  name="Orders"
+                  fill={xmas ? "#123D32" : "#18181b"}
+                  radius={[0, 6, 6, 0]}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -465,7 +497,12 @@ export function SupervisorDashboardClient() {
                 <XAxis dataKey="size" tick={{ fontSize: 11, fill: "#18181b" }} />
                 <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#71717a" }} />
                 <Tooltip />
-                <Bar dataKey="units" name="Units" fill="#3f3f46" radius={[6, 6, 0, 0]} />
+                <Bar
+                  dataKey="units"
+                  name="Units"
+                  fill={xmas ? "#174B3B" : "#3f3f46"}
+                  radius={[6, 6, 0, 0]}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>

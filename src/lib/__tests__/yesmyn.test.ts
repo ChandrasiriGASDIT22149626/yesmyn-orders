@@ -38,7 +38,16 @@ import {
   classifyExcelOrderStatus,
   parseOrderExcelBuffer,
 } from "@/lib/excel/order-import";
-import type { OrderRecord } from "@/types/database";
+import {
+  buildNormalizedStockKey,
+  groupJobSheetItemsByProduct,
+} from "@/lib/utils/stock";
+import { buildJobSheetPdf } from "@/lib/pdf/job-sheet-pdf";
+import {
+  isAutomaticChristmasSeason,
+  resolveChristmasState,
+} from "@/lib/theme/christmas";
+import type { JobSheetRecord, OrderRecord } from "@/types/database";
 
 const SAMPLE_ORDER: OrderRecord = {
   id: "11111111-1111-1111-1111-111111111111",
@@ -739,5 +748,179 @@ describe("YESMYN Excel Order Import & Status Classification", () => {
     expect(parsed.orders[0].grand_total).toBe(2750);
     expect(parsed.orders[0].order_status).toBe("RETURNED");
     expect(parsed.orders[0].status_section).toBe("Return");
+  });
+});
+
+describe("Stock Normalization, Job Sheet Grouping & A4 PDF Generation", () => {
+  it("normalizes Style + Size (2XL/XXL) + Colour keys consistently", () => {
+    const stockKey = buildNormalizedStockKey({
+      style_code: " ys002v1 ",
+      product_name: "Angel Trumpets",
+      size: "2XL",
+      colour: " Peach ",
+    });
+    const orderKey = buildNormalizedStockKey({
+      style_code: "YS002V1",
+      product_name: "YS002V1",
+      size: "XXL",
+      colour: "peach",
+    });
+
+    expect(stockKey.composite_key).toBe(orderKey.composite_key);
+    expect(stockKey.size_key).toBe("XXL");
+    expect(stockKey.colour_key).toBe("peach");
+
+    const unspecified = buildNormalizedStockKey({
+      style_code: "",
+      product_name: "Epic Leaf",
+      size: "M",
+      colour: "Brown",
+    });
+    expect(unspecified.style_code).toBe("Not specified");
+    expect(unspecified.style_key).toBe("NOT_SPECIFIED::EPIC LEAF");
+  });
+
+  it("groups job sheet items by product and builds valid single & multi-page A4 PDFs", () => {
+    const sampleSheet: JobSheetRecord = {
+      id: "js-1",
+      job_sheet_number: "YS-JS-001",
+      generated_date: "2026-12-17",
+      total_quantity: 4,
+      product_count: 3,
+      status: "PENDING",
+      prepared_by: "Admin",
+      checked_by: null,
+      approved_by: null,
+      notes: null,
+      created_by: null,
+      updated_by: null,
+      created_at: "2026-12-17T10:00:00.000Z",
+      updated_at: "2026-12-17T10:00:00.000Z",
+      items: [
+        {
+          id: "1",
+          job_sheet_id: "js-1",
+          product_name: "FLORAL",
+          style_code: "Y004V1",
+          style_key: "Y004V1",
+          size: "XS",
+          size_key: "XS",
+          colour: "Navy Blue",
+          colour_key: "navy blue",
+          quantity: 1,
+          sort_order: 0,
+        },
+        {
+          id: "2",
+          job_sheet_id: "js-1",
+          product_name: "FLORAL",
+          style_code: "Y004V1",
+          style_key: "Y004V1",
+          size: "S",
+          size_key: "S",
+          colour: "Cream",
+          colour_key: "cream",
+          quantity: 1,
+          sort_order: 1,
+        },
+        {
+          id: "3",
+          job_sheet_id: "js-1",
+          product_name: "ANGEL TRUMPETS",
+          style_code: "Y002V1",
+          style_key: "Y002V1",
+          size: "2XL",
+          size_key: "XXL",
+          colour: "Peach",
+          colour_key: "peach",
+          quantity: 1,
+          sort_order: 2,
+        },
+        {
+          id: "4",
+          job_sheet_id: "js-1",
+          product_name: "EPIC LEAF",
+          style_code: "Not specified",
+          style_key: "NOT_SPECIFIED::EPIC LEAF",
+          size: "M",
+          size_key: "M",
+          colour: "Brown",
+          colour_key: "brown",
+          quantity: 1,
+          sort_order: 3,
+        },
+      ],
+    };
+
+    const sections = groupJobSheetItemsByProduct(sampleSheet.items ?? []);
+    expect(sections).toHaveLength(3);
+    expect(sections[0].total_qty).toBe(2);
+
+    const pdf = buildJobSheetPdf(sampleSheet);
+    expect(pdf.getNumberOfPages()).toBe(1);
+    const pdfBytes = pdf.output("arraybuffer");
+    expect(pdfBytes.byteLength).toBeGreaterThan(1500);
+
+    // Multi-page pagination check for 35 items
+    const manyItems = Array.from({ length: 35 }, (_, idx) => ({
+      id: `row-${idx}`,
+      job_sheet_id: "js-2",
+      product_name: `PRODUCT ${Math.floor(idx / 5)}`,
+      style_code: `YS0${Math.floor(idx / 5)}V1`,
+      style_key: `YS0${Math.floor(idx / 5)}V1`,
+      size: ["XS", "S", "M", "L", "XL"][idx % 5],
+      size_key: ["XS", "S", "M", "L", "XL"][idx % 5],
+      colour: `Colour ${idx}`,
+      colour_key: `colour ${idx}`,
+      quantity: 2,
+      sort_order: idx,
+    }));
+    const multiPdf = buildJobSheetPdf({
+      ...sampleSheet,
+      job_sheet_number: "YS-JS-002",
+      total_quantity: 70,
+      product_count: 7,
+      items: manyItems,
+    });
+    expect(multiPdf.getNumberOfPages()).toBeGreaterThan(1);
+  });
+});
+
+describe("Automatic Christmas Mode & Snowfall State Resolution", () => {
+  it("activates automatically Dec 1 – Dec 31 in Asia/Colombo and turns OFF Jan 1 – Nov 30", () => {
+    // 2026-11-30T18:30:00Z is 2026-12-01 00:00:00 in Asia/Colombo (+05:30)
+    expect(isAutomaticChristmasSeason(new Date("2026-11-30T18:30:00.000Z"))).toBe(true);
+    // 2026-11-30T18:29:59Z is 2026-11-30 23:59:59 in Asia/Colombo
+    expect(isAutomaticChristmasSeason(new Date("2026-11-30T18:29:59.000Z"))).toBe(false);
+    // 2026-12-31T18:29:59Z is 2026-12-31 23:59:59 in Asia/Colombo
+    expect(isAutomaticChristmasSeason(new Date("2026-12-31T18:29:59.000Z"))).toBe(true);
+    // 2026-12-31T18:30:00Z is 2027-01-01 00:00:00 in Asia/Colombo
+    expect(isAutomaticChristmasSeason(new Date("2026-12-31T18:30:00.000Z"))).toBe(false);
+  });
+
+  it("handles Admin manual overrides and independent snowfall preferences", () => {
+    // Auto in December with default snowfall -> both ON
+    expect(
+      resolveChristmasState({ override: "auto", snowfallPref: true, autoSeason: true })
+    ).toEqual({ isChristmasActive: true, isSnowfallActive: true });
+
+    // Admin turns Snowfall OFF independently in December
+    expect(
+      resolveChristmasState({ override: "auto", snowfallPref: false, autoSeason: true })
+    ).toEqual({ isChristmasActive: true, isSnowfallActive: false });
+
+    // Admin manually turns Christmas Mode OFF in December -> disables snowfall too
+    expect(
+      resolveChristmasState({ override: "off", snowfallPref: true, autoSeason: true })
+    ).toEqual({ isChristmasActive: false, isSnowfallActive: false });
+
+    // Admin manually turns Christmas Mode ON outside December -> restores saved snowfall pref
+    expect(
+      resolveChristmasState({ override: "on", snowfallPref: true, autoSeason: false })
+    ).toEqual({ isChristmasActive: true, isSnowfallActive: true });
+
+    expect(
+      resolveChristmasState({ override: "on", snowfallPref: false, autoSeason: false })
+    ).toEqual({ isChristmasActive: true, isSnowfallActive: false });
   });
 });

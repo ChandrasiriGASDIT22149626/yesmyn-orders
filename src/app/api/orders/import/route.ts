@@ -1,7 +1,6 @@
 import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { connectToDatabase } from "@/lib/db/mongodb";
-import { OrderModel } from "@/lib/db/models";
+import { connectToDatabase, prisma } from "@/lib/db/prisma";
 import { bulkCreateOrdersBatch, type BulkImportOrderEntry } from "@/lib/db/services";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canCreateOrders } from "@/lib/auth/permissions";
@@ -21,10 +20,6 @@ export interface PreviewOrderWithDbStatus extends ParsedImportOrderGroup {
   importState: "valid" | "needs_review" | "duplicate" | "invalid";
 }
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function roundMoney(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -37,13 +32,16 @@ async function normalizeAndEnrichPreviewOrders(
   );
 
   const existingUpperSet = new Set<string>();
-  if (candidateNumbers.length > 0) {
-    const orFilters = candidateNumbers.map((num) => ({
-      order_number: new RegExp(`^${escapeRegex(num)}$`, "i"),
-    }));
-    const existingDocs = await OrderModel.find({ $or: orFilters })
-      .select("order_number")
-      .lean();
+  for (let i = 0; i < candidateNumbers.length; i += 200) {
+    const chunk = candidateNumbers.slice(i, i + 200);
+    const existingDocs = await prisma.order.findMany({
+      where: {
+        OR: chunk.map((num) => ({
+          order_number: { equals: num, mode: "insensitive" },
+        })),
+      },
+      select: { order_number: true },
+    });
     for (const d of existingDocs) {
       existingUpperSet.add(String(d.order_number).trim().toUpperCase());
     }
@@ -301,7 +299,7 @@ export async function POST(request: NextRequest) {
 
   await connectToDatabase();
 
-  // Stage A helper: revalidate edited/filtered preview rows live against MongoDB
+  // Stage A helper: revalidate edited/filtered preview rows live against PostgreSQL
   if (mode === "revalidate") {
     if (!parsedPayloadOrders) {
       return NextResponse.json(
@@ -373,7 +371,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(buildPreviewSummaryPayload(parsedMeta, previewOrders));
   }
 
-  // Commit mode: import all valid / reviewed non-duplicate rows cleanly into MongoDB
+  // Commit mode: import all valid / reviewed non-duplicate rows cleanly into PostgreSQL
   const validOrders = previewOrders.filter((o) => o.importState === "valid");
   const needsReviewOrders = previewOrders.filter((o) => o.importState === "needs_review");
   const duplicateOrders = previewOrders.filter((o) => o.importState === "duplicate");
@@ -501,6 +499,8 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  let stockSummary = { allocatedUnits: 0, shortageUnits: 0, releasedUnits: 0 };
+
   if (batchEntries.length > 0) {
     const batchRes = await bulkCreateOrdersBatch({
       orders: batchEntries,
@@ -511,6 +511,7 @@ export async function POST(request: NextRequest) {
     importedCount += batchRes.importedCount;
     duplicateCount += batchRes.duplicateCount;
     failedCount += batchRes.failedCount;
+    stockSummary = batchRes.stockSummary;
     for (const [k, v] of Object.entries(batchRes.statusBreakdown)) {
       statusBreakdown[k] = (statusBreakdown[k] ?? 0) + v;
     }
@@ -531,6 +532,7 @@ export async function POST(request: NextRequest) {
     reviewRequiredCount,
     failedCount,
     statusBreakdown,
+    stockSummary,
     results,
   });
 }

@@ -4,6 +4,7 @@ import { FileSpreadsheet, Plus } from "lucide-react";
 import { requireStaffPageSession } from "@/lib/auth/session";
 import { OrderStatusSectionsStrip } from "@/components/orders/order-status-sections-strip";
 import { SupervisorDashboardClient } from "@/components/dashboard/supervisor-dashboard-client";
+import { ChristmasGreetingBanner } from "@/components/dashboard/christmas-greeting-banner";
 
 export const dynamic = "force-dynamic";
 
@@ -39,6 +40,8 @@ export default async function DashboardPage() {
           </Link>
         </div>
       </div>
+
+      <ChristmasGreetingBanner />
 
       <OrderStatusSectionsStrip />
 

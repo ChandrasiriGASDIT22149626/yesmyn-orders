@@ -1,18 +1,12 @@
 import crypto from "crypto";
-import mongoose from "mongoose";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
+import type { Prisma } from "@prisma/client";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import {
-  CounterModel,
-  CourierCompanyModel,
-  CourierExportBatchModel,
-  CustomerModel,
-  OrderModel,
-  OrderStatusHistoryModel,
-  PaymentTransactionModel,
-  ReturnRecordModel,
-  StaffActivityLogModel,
-  StaffUserModel,
-} from "@/lib/db/models";
+  releaseOrderItemAllocationsTx,
+  releaseOrderStockBeforeDeleteTx,
+  syncOrderStockAndProductionTx,
+  type StockSyncResult,
+} from "@/lib/db/stock-services";
 import { getOrCreateSystemSettings } from "@/lib/auth/session";
 import { getColomboDateString } from "@/lib/utils/date";
 import { calculateOrderFinancials } from "@/lib/utils/financials";
@@ -38,47 +32,33 @@ import type {
   StaffRole,
 } from "@/types/database";
 
-/**
- * Runs work inside a MongoDB ACID transaction when supported (Atlas Replica Set),
- * falling back cleanly on standalone local dev MongoDB instances.
- */
-async function runWithOptionalTransaction<T>(
-  fn: (session: mongoose.ClientSession | null) => Promise<T>
+type DbClient = Prisma.TransactionClient | typeof prisma;
+
+async function runInTransaction<T>(
+  fn: (tx: Prisma.TransactionClient) => Promise<T>
 ): Promise<T> {
-  const conn = await connectToDatabase();
-  const session = await conn.startSession();
-  try {
-    let result!: T;
-    await session.withTransaction(async () => {
-      result = await fn(session);
-    });
-    return result;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "";
-    if (
-      msg.includes("Transaction numbers are only allowed on a replica set") ||
-      msg.includes("does not support transactions")
-    ) {
-      return await fn(null);
-    }
-    throw err;
-  } finally {
-    await session.endSession();
-  }
+  await connectToDatabase();
+  return prisma.$transaction((tx) => fn(tx), {
+    maxWait: 10000,
+    timeout: 30000,
+  });
 }
 
 export async function getNextYesmynOrderNumber(
   prefix = "YES-",
-  session: mongoose.ClientSession | null = null
+  db: DbClient = prisma
 ): Promise<string> {
   for (let attempt = 0; attempt < 25; attempt++) {
-    const counter = await CounterModel.findByIdAndUpdate(
-      "order_number",
-      { $inc: { seq: 1 } },
-      { upsert: true, new: true, session: session ?? undefined }
-    );
+    const counter = await db.counter.upsert({
+      where: { id: "order_number" },
+      create: { id: "order_number", seq: 1 },
+      update: { seq: { increment: 1 } },
+    });
     const candidate = `${prefix}${String(counter.seq).padStart(6, "0")}`;
-    const exists = await OrderModel.exists({ order_number: candidate }).session(session);
+    const exists = await db.order.findFirst({
+      where: { order_number: { equals: candidate, mode: "insensitive" } },
+      select: { id: true },
+    });
     if (!exists) {
       return candidate;
     }
@@ -88,13 +68,13 @@ export async function getNextYesmynOrderNumber(
 
 export async function refreshCustomerStats(
   customerId: string,
-  session: mongoose.ClientSession | null = null
+  db: DbClient = prisma
 ) {
   if (!customerId) return;
-  const orders = await OrderModel.find({ customer_id: customerId })
-    .session(session)
-    .select("order_status grand_total created_at")
-    .lean();
+  const orders = await db.order.findMany({
+    where: { customer_id: customerId },
+    select: { order_status: true, grand_total: true, created_at: true },
+  });
 
   let totalOrders = 0;
   let totalPurchaseValue = 0;
@@ -113,17 +93,14 @@ export async function refreshCustomerStats(
     }
   }
 
-  await CustomerModel.updateOne(
-    { _id: customerId },
-    {
-      $set: {
-        total_orders: totalOrders,
-        total_purchase_value: Math.round(totalPurchaseValue * 100) / 100,
-        last_order_at: lastOrderAt,
-      },
+  await db.customer.update({
+    where: { id: customerId },
+    data: {
+      total_orders: totalOrders,
+      total_purchase_value: Math.round(totalPurchaseValue * 100) / 100,
+      last_order_at: lastOrderAt,
     },
-    { session: session ?? undefined }
-  );
+  });
 }
 
 export interface CreateOrderInput {
@@ -183,14 +160,13 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
   const settings = await getOrCreateSystemSettings();
   const todayLk = getColomboDateString();
 
-  return runWithOptionalTransaction(async (session) => {
+  return runInTransaction(async (tx) => {
     // 1. Idempotency check via submission_token
     if (input.submission_token) {
-      const existingByToken = await OrderModel.findOne({
-        submission_token: input.submission_token,
-      })
-        .session(session)
-        .lean();
+      const existingByToken = await tx.order.findUnique({
+        where: { submission_token: input.submission_token },
+        include: { items: true },
+      });
       if (existingByToken) {
         return serializeDoc<OrderRecord>(existingByToken);
       }
@@ -199,12 +175,13 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
     // 2. Duplicate external import check
     const cleanExternalId = input.external_order_id?.trim() || null;
     if (cleanExternalId) {
-      const existingByExt = await OrderModel.findOne({
-        order_source: input.order_source,
-        external_order_id: cleanExternalId,
-      })
-        .session(session)
-        .lean();
+      const existingByExt = await tx.order.findFirst({
+        where: {
+          order_source: input.order_source,
+          external_order_id: cleanExternalId,
+        },
+        include: { items: true },
+      });
       if (existingByExt) {
         return serializeDoc<OrderRecord>(existingByExt);
       }
@@ -212,41 +189,52 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
 
     // 3. Find or create normalized Customer without creating duplicates
     let customerDoc = input.customer_id
-      ? await CustomerModel.findById(input.customer_id).session(session)
+      ? await tx.customer.findUnique({
+          where: { id: input.customer_id },
+          include: { addresses: true },
+        })
       : null;
 
     if (!customerDoc) {
-      customerDoc = await CustomerModel.findOne({ phone: normPhone }).session(session);
+      customerDoc = await tx.customer.findUnique({
+        where: { phone: normPhone },
+        include: { addresses: true },
+      });
     }
 
     let addressId: string | null = null;
     if (!customerDoc) {
       const newCustId = crypto.randomUUID();
       addressId = crypto.randomUUID();
-      customerDoc = new CustomerModel({
-        _id: newCustId,
-        full_name: input.customer_name.trim(),
-        phone: normPhone,
-        created_by: input.actor_id,
-        addresses: [
-          {
-            id: addressId,
-            customer_id: newCustId,
-            label: "Primary",
-            address_line: input.delivery_address.trim(),
-            city: input.city.trim(),
-            district: input.district.trim(),
-            is_default: true,
+      customerDoc = await tx.customer.create({
+        data: {
+          id: newCustId,
+          full_name: input.customer_name.trim(),
+          phone: normPhone,
+          created_by: input.actor_id,
+          addresses: {
+            create: {
+              id: addressId,
+              label: "Primary",
+              address_line: input.delivery_address.trim(),
+              city: input.city.trim(),
+              district: input.district.trim(),
+              is_default: true,
+            },
           },
-        ],
+        },
+        include: { addresses: true },
       });
-      await customerDoc.save({ session: session ?? undefined });
     } else {
-      if (input.customer_name.trim()) {
-        customerDoc.full_name = input.customer_name.trim();
+      if (input.customer_name.trim() && input.customer_name.trim() !== customerDoc.full_name) {
+        await tx.customer.update({
+          where: { id: customerDoc.id },
+          data: { full_name: input.customer_name.trim() },
+        });
       }
+
       const existingAddr = customerDoc.addresses.find(
-        (a: { address_line: string; city: string; district: string; id: string }) =>
+        (a) =>
           a.address_line.toLowerCase() === input.delivery_address.trim().toLowerCase() &&
           a.city.toLowerCase() === input.city.trim().toLowerCase() &&
           a.district.toLowerCase() === input.district.trim().toLowerCase()
@@ -256,36 +244,37 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
       } else {
         addressId = crypto.randomUUID();
         const isFirst = customerDoc.addresses.length === 0;
-        customerDoc.addresses.push({
-          id: addressId,
-          customer_id: customerDoc._id,
-          label: isFirst ? "Primary" : `Delivery #${customerDoc.addresses.length + 1}`,
-          address_line: input.delivery_address.trim(),
-          city: input.city.trim(),
-          district: input.district.trim(),
-          is_default: isFirst,
+        await tx.customerAddress.create({
+          data: {
+            id: addressId,
+            customer_id: customerDoc.id,
+            label: isFirst ? "Primary" : `Delivery #${customerDoc.addresses.length + 1}`,
+            address_line: input.delivery_address.trim(),
+            city: input.city.trim(),
+            district: input.district.trim(),
+            is_default: isFirst,
+          },
         });
       }
-      await customerDoc.save({ session: session ?? undefined });
     }
 
     // 4. Resolve courier id / name (preserving Excel courier name if provided)
     let courierName: string | null = input.courier_name?.trim() || null;
     let cleanCourierId = input.courier_id || null;
     if (cleanCourierId) {
-      const courier = await CourierCompanyModel.findById(cleanCourierId)
-        .session(session)
-        .lean<{ name: string }>();
+      const courier = await tx.courierCompany.findUnique({
+        where: { id: cleanCourierId },
+        select: { name: true },
+      });
       if (courier) courierName = String(courier.name);
     } else if (courierName) {
-      const matchedCourier = await CourierCompanyModel.findOne({
-        name: new RegExp(`^${courierName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
-      })
-        .session(session)
-        .lean<{ _id: string; name: string }>();
+      const matchedCourier = await tx.courierCompany.findFirst({
+        where: { name: { equals: courierName, mode: "insensitive" } },
+        select: { id: true, name: true },
+      });
       if (matchedCourier) {
-        cleanCourierId = String(matchedCourier._id);
-        courierName = String(matchedCourier.name);
+        cleanCourierId = matchedCourier.id;
+        courierName = matchedCourier.name;
       }
     }
 
@@ -301,13 +290,10 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
 
     const explicitOrderNumber = input.order_number?.trim() || null;
     if (explicitOrderNumber) {
-      const escapedOrd = explicitOrderNumber.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const dupOrder = await OrderModel.findOne({
-        order_number: new RegExp(`^${escapedOrd}$`, "i"),
-      })
-        .session(session)
-        .select("_id")
-        .lean();
+      const dupOrder = await tx.order.findFirst({
+        where: { order_number: { equals: explicitOrderNumber, mode: "insensitive" } },
+        select: { id: true },
+      });
       if (dupOrder) {
         throw new Error(`DUPLICATE_ORDER_NUMBER:${explicitOrderNumber}`);
       }
@@ -315,7 +301,7 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
 
     const orderNumber =
       explicitOrderNumber ||
-      (await getNextYesmynOrderNumber(settings.order_prefix || "YES-", session));
+      (await getNextYesmynOrderNumber(settings.order_prefix || "YES-", tx));
     const orderId = crypto.randomUUID();
     const now = new Date();
     const initialStatus: OrderStatus = input.initial_status ?? "NEW";
@@ -361,153 +347,162 @@ export async function createOrderTx(input: CreateOrderInput): Promise<OrderRecor
       ).join(", ") ||
       null;
 
-    const orderDoc = new OrderModel({
-      _id: orderId,
-      order_number: orderNumber,
-      submission_token: input.submission_token || null,
-      order_source: input.order_source,
-      intake_type: input.intake_type,
-      external_order_id: cleanExternalId,
-      customer_id: customerDoc._id,
-      customer_address_id: addressId,
-      customer_name: input.customer_name.trim(),
-      customer_phone: normPhone,
-      delivery_address: input.delivery_address.trim(),
-      city: input.city.trim(),
-      district: input.district.trim(),
-      product_code: input.product_code.trim().toUpperCase(),
-      product_name: input.product_name?.trim() || null,
-      size: input.size,
-      custom_size_details: input.custom_size_details?.trim() || null,
-      colour: primaryColour,
-      quantity: totalQty,
-      items: normalizedItems,
-      product_subtotal: fin.productSubtotal,
-      discount: fin.discount,
-      delivery_fee: fin.deliveryFee,
-      grand_total: fin.grandTotal,
-      amount_paid: fin.amountPaid,
-      outstanding_balance: fin.outstandingBalance,
-      cod_collection_amount: fin.codCollectionAmount,
-      payment_method: input.payment_method,
-      payment_status: input.payment_status,
-      payment_reference: input.payment_reference?.trim() || null,
-      payment_proof_url: input.payment_proof_url?.trim() || null,
-      payment_confirmation_date: input.payment_status === "PAID" ? now : null,
-      payment_confirmed_by: input.payment_status === "PAID" ? input.actor_id : null,
-      order_status: initialStatus,
-      order_date: input.order_date || todayLk,
-      expected_dispatch_date: input.expected_dispatch_date || todayLk,
-      courier_id: cleanCourierId,
-      courier_name: courierName,
-      tracking_number: input.tracking_number?.trim() || null,
-      dispatched_at: ["DISPATCHED", "DELIVERED", "RETURNED"].includes(initialStatus)
-        ? now
-        : null,
-      delivered_at: initialStatus === "DELIVERED" ? now : null,
-      returned_at: initialStatus === "RETURNED" ? now : null,
-      cancelled_at: initialStatus === "CANCELLED" ? now : null,
-      notes: input.notes?.trim() || null,
-      created_by: input.actor_id,
-      updated_by: input.actor_id,
+    const orderDoc = await tx.order.create({
+      data: {
+        id: orderId,
+        order_number: orderNumber,
+        submission_token: input.submission_token || null,
+        order_source: input.order_source,
+        intake_type: input.intake_type,
+        external_order_id: cleanExternalId,
+        customer_id: customerDoc.id,
+        customer_address_id: addressId,
+        customer_name: input.customer_name.trim(),
+        customer_phone: normPhone,
+        delivery_address: input.delivery_address.trim(),
+        city: input.city.trim(),
+        district: input.district.trim(),
+        product_code: input.product_code.trim().toUpperCase(),
+        product_name: input.product_name?.trim() || null,
+        size: input.size,
+        custom_size_details: input.custom_size_details?.trim() || null,
+        colour: primaryColour,
+        quantity: totalQty,
+        product_subtotal: fin.productSubtotal,
+        discount: fin.discount,
+        delivery_fee: fin.deliveryFee,
+        grand_total: fin.grandTotal,
+        amount_paid: fin.amountPaid,
+        outstanding_balance: fin.outstandingBalance,
+        cod_collection_amount: fin.codCollectionAmount,
+        payment_method: input.payment_method,
+        payment_status: input.payment_status,
+        payment_reference: input.payment_reference?.trim() || null,
+        payment_proof_url: input.payment_proof_url?.trim() || null,
+        payment_confirmation_date: input.payment_status === "PAID" ? now : null,
+        payment_confirmed_by: input.payment_status === "PAID" ? input.actor_id : null,
+        order_status: initialStatus,
+        order_date: input.order_date || todayLk,
+        expected_dispatch_date: input.expected_dispatch_date || todayLk,
+        courier_id: cleanCourierId,
+        courier_name: courierName,
+        tracking_number: input.tracking_number?.trim() || null,
+        dispatched_at: ["DISPATCHED", "DELIVERED", "RETURNED"].includes(initialStatus)
+          ? now
+          : null,
+        delivered_at: initialStatus === "DELIVERED" ? now : null,
+        returned_at: initialStatus === "RETURNED" ? now : null,
+        cancelled_at: initialStatus === "CANCELLED" ? now : null,
+        notes: input.notes?.trim() || null,
+        created_by: input.actor_id,
+        updated_by: input.actor_id,
+        items: {
+          create: normalizedItems.map((item) => ({
+            id: item.id,
+            product_code: item.product_code,
+            product_name: item.product_name,
+            size: item.size,
+            size_label: item.size_label ?? null,
+            colour: item.colour ?? null,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+            line_total: item.line_total,
+          })),
+        },
+      },
+      include: { items: true },
     });
 
-    await orderDoc.save({ session: session ?? undefined });
-
     // 6. Status history
-    await OrderStatusHistoryModel.create(
-      [
-        {
-          order_id: orderId,
-          previous_status: null,
-          new_status: initialStatus,
-          is_restore: false,
-          notes:
-            input.intake_type === "auto_import"
-              ? `Imported automatically (${initialStatus})`
-              : explicitOrderNumber
-                ? `Imported from Excel (${initialStatus})`
-                : "Order created",
-          changed_by: input.actor_id,
-          changed_by_name: input.actor_name,
-          changed_by_role: input.actor_role ?? null,
-          changed_at: now,
-        },
-      ],
-      { session: session ?? undefined }
-    );
+    await tx.orderStatusHistory.create({
+      data: {
+        order_id: orderId,
+        previous_status: null,
+        new_status: initialStatus,
+        is_restore: false,
+        notes:
+          input.intake_type === "auto_import"
+            ? `Imported automatically (${initialStatus})`
+            : explicitOrderNumber
+              ? `Imported from Excel (${initialStatus})`
+              : "Order created",
+        changed_by: input.actor_id,
+        changed_by_name: input.actor_name,
+        changed_by_role: input.actor_role ?? null,
+        changed_at: now,
+      },
+    });
 
     // 6b. Create ReturnRecord automatically if imported directly with RETURNED status
     if (initialStatus === "RETURNED") {
-      await ReturnRecordModel.create(
-        [
-          {
-            order_id: orderId,
-            return_reason: input.return_reason?.trim() || "Imported as Returned",
-            return_date: input.return_date || input.order_date || todayLk,
-            return_notes: input.notes?.trim() || null,
-            courier_id: cleanCourierId,
-            courier_name: courierName,
-            is_active: true,
-            recorded_by: input.actor_id,
-            created_at: now,
-          },
-        ],
-        { session: session ?? undefined }
-      );
+      await tx.returnRecord.create({
+        data: {
+          order_id: orderId,
+          return_reason: input.return_reason?.trim() || "Imported as Returned",
+          return_date: input.return_date || input.order_date || todayLk,
+          return_notes: input.notes?.trim() || null,
+          courier_id: cleanCourierId,
+          courier_name: courierName,
+          is_active: true,
+          recorded_by: input.actor_id,
+          created_at: now,
+        },
+      });
     }
 
     // 7. Initial payment transaction if amount_paid > 0
     if (fin.amountPaid > 0) {
-      await PaymentTransactionModel.create(
-        [
-          {
-            order_id: orderId,
-            amount: fin.amountPaid,
-            transaction_type: "PAYMENT",
-            payment_method: input.payment_method,
-            payment_status_after: input.payment_status,
-            reference_number: input.payment_reference?.trim() || null,
-            proof_url: input.payment_proof_url?.trim() || null,
-            notes: "Initial payment recorded at order creation",
-            recorded_by: input.actor_id,
-            recorded_by_name: input.actor_name,
-            confirmed_by: input.payment_status === "PAID" ? input.actor_id : null,
-            transaction_date: now,
-          },
-        ],
-        { session: session ?? undefined }
-      );
+      await tx.paymentTransaction.create({
+        data: {
+          order_id: orderId,
+          amount: fin.amountPaid,
+          transaction_type: "PAYMENT",
+          payment_method: input.payment_method,
+          payment_status_after: input.payment_status,
+          reference_number: input.payment_reference?.trim() || null,
+          proof_url: input.payment_proof_url?.trim() || null,
+          notes: "Initial payment recorded at order creation",
+          recorded_by: input.actor_id,
+          recorded_by_name: input.actor_name,
+          confirmed_by: input.payment_status === "PAID" ? input.actor_id : null,
+          transaction_date: now,
+        },
+      });
     }
 
     // 8. Staff activity log
-    await StaffActivityLogModel.create(
-      [
-        {
-          staff_id: input.actor_id,
-          staff_name: input.actor_name,
-          action_type:
-            input.intake_type === "auto_import"
-              ? "WEBSITE_ORDER_IMPORTED"
-              : "ORDER_CREATED",
-          entity_type: "order",
-          entity_id: orderId,
-          order_id: orderId,
-          order_number: orderNumber,
-          description: `${input.actor_name} created order ${orderNumber} for ${orderDoc.customer_name} (${orderDoc.product_code})`,
-          metadata: {
-            source: orderDoc.order_source,
-            intake_type: orderDoc.intake_type,
-            grand_total: fin.grandTotal,
-          },
-          created_at: now,
+    await tx.staffActivityLog.create({
+      data: {
+        staff_id: input.actor_id,
+        staff_name: input.actor_name,
+        action_type:
+          input.intake_type === "auto_import"
+            ? "WEBSITE_ORDER_IMPORTED"
+            : "ORDER_CREATED",
+        entity_type: "order",
+        entity_id: orderId,
+        order_id: orderId,
+        order_number: orderNumber,
+        description: `${input.actor_name} created order ${orderNumber} for ${orderDoc.customer_name} (${orderDoc.product_code})`,
+        metadata: {
+          source: orderDoc.order_source,
+          intake_type: orderDoc.intake_type,
+          grand_total: fin.grandTotal,
         },
-      ],
-      { session: session ?? undefined }
+        created_at: now,
+      },
+    });
+
+    // 9. Automatic stock checking & production requirement calculation
+    await syncOrderStockAndProductionTx(
+      orderId,
+      tx,
+      { actor_id: input.actor_id, actor_name: input.actor_name },
+      { isInitialCreation: true }
     );
 
-    // 9. Refresh customer aggregates
-    await refreshCustomerStats(customerDoc._id, session);
+    // 10. Refresh customer aggregates
+    await refreshCustomerStats(customerDoc.id, tx);
 
     return serializeDoc<OrderRecord>(orderDoc);
   });
@@ -559,28 +554,31 @@ export async function updateOrderDetailsTx(params: {
 
   const settings = await getOrCreateSystemSettings();
 
-  return runWithOptionalTransaction(async (session) => {
-    const orderDoc = await OrderModel.findById(params.order_id).session(session);
+  return runInTransaction(async (tx) => {
+    const orderDoc = await tx.order.findUnique({
+      where: { id: params.order_id },
+      include: { items: true },
+    });
     if (!orderDoc) throw new Error("Order not found.");
 
     // Check Order ID uniqueness if explicitly changed
+    let nextOrderNumberValue = orderDoc.order_number;
     const nextOrderNumber = params.order_number?.trim();
     if (
       nextOrderNumber &&
       nextOrderNumber.toUpperCase() !== String(orderDoc.order_number).toUpperCase()
     ) {
-      const escaped = nextOrderNumber.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const conflict = await OrderModel.findOne({
-        _id: { $ne: orderDoc._id },
-        order_number: new RegExp(`^${escaped}$`, "i"),
-      })
-        .session(session)
-        .select("_id")
-        .lean();
+      const conflict = await tx.order.findFirst({
+        where: {
+          id: { not: orderDoc.id },
+          order_number: { equals: nextOrderNumber, mode: "insensitive" },
+        },
+        select: { id: true },
+      });
       if (conflict) {
         throw new Error(`Order ID "${nextOrderNumber}" already exists.`);
       }
-      orderDoc.order_number = nextOrderNumber;
+      nextOrderNumberValue = nextOrderNumber;
     }
 
     // Resolve courier (matching selected ID or preserving edited/free-text courier name)
@@ -594,19 +592,19 @@ export async function updateOrderDetailsTx(params: {
         : (orderDoc.courier_id ?? null);
 
     if (params.courier_id) {
-      const c = await CourierCompanyModel.findById(params.courier_id)
-        .session(session)
-        .lean<{ name: string }>();
+      const c = await tx.courierCompany.findUnique({
+        where: { id: params.courier_id },
+        select: { name: true },
+      });
       if (c) courierName = String(c.name);
     } else if (courierName && !params.courier_id) {
-      const matched = await CourierCompanyModel.findOne({
-        name: new RegExp(`^${courierName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
-      })
-        .session(session)
-        .lean<{ _id: string; name: string }>();
+      const matched = await tx.courierCompany.findFirst({
+        where: { name: { equals: courierName, mode: "insensitive" } },
+        select: { id: true, name: true },
+      });
       if (matched) {
-        cleanCourierId = String(matched._id);
-        courierName = String(matched.name);
+        cleanCourierId = matched.id;
+        courierName = matched.name;
       } else {
         cleanCourierId = null;
       }
@@ -707,6 +705,8 @@ export async function updateOrderDetailsTx(params: {
       params.payment_method ?? (orderDoc.payment_method as PaymentMethod);
     let nextPaymentStatus: PaymentStatus = orderDoc.payment_status as PaymentStatus;
     let nextAmountPaid = Number(orderDoc.amount_paid || 0);
+    let nextPaymentConfirmationDate = orderDoc.payment_confirmation_date;
+    let nextPaymentConfirmedBy = orderDoc.payment_confirmed_by;
 
     if (params.payment_status && params.payment_status !== orderDoc.payment_status) {
       if (
@@ -730,8 +730,8 @@ export async function updateOrderDetailsTx(params: {
         nextAmountPaid = 0;
       }
       if (nextPaymentStatus === "PAID") {
-        orderDoc.payment_confirmation_date = new Date();
-        orderDoc.payment_confirmed_by = params.actor_id;
+        nextPaymentConfirmationDate = new Date();
+        nextPaymentConfirmedBy = params.actor_id;
       }
     }
 
@@ -757,64 +757,19 @@ export async function updateOrderDetailsTx(params: {
       new Set(normalizedItems.map((i) => i.colour).filter(Boolean) as string[])
     );
 
-    if (params.order_source) orderDoc.order_source = params.order_source;
-    orderDoc.customer_name = params.customer_name.trim();
-    orderDoc.customer_phone = normPhone;
-    orderDoc.delivery_address = params.delivery_address.trim();
-    orderDoc.city = params.city?.trim() || orderDoc.city || "Colombo";
-    orderDoc.district = params.district?.trim() || orderDoc.district || "Colombo";
-    orderDoc.product_code = primaryProductCode;
-    orderDoc.product_name =
-      distinctNames.length > 1
-        ? distinctNames.join(", ")
-        : (params.product_name !== undefined
-            ? params.product_name?.trim() || primaryItem?.product_name || null
-            : primaryItem?.product_name || orderDoc.product_name || null);
-    orderDoc.size = (primaryItem?.size ?? params.size ?? orderDoc.size) as OrderSize;
-    orderDoc.custom_size_details =
-      primaryItem?.size === "Custom"
-        ? primaryItem.size_label || null
-        : params.custom_size_details !== undefined
-          ? params.custom_size_details?.trim() || null
-          : orderDoc.custom_size_details;
-    orderDoc.colour =
-      distinctColours.length > 0
-        ? distinctColours.join(", ")
-        : params.colour !== undefined
-          ? params.colour?.trim() || null
-          : null;
-    orderDoc.quantity = totalQty;
-    orderDoc.items = normalizedItems;
-    orderDoc.product_subtotal = fin.productSubtotal;
-    orderDoc.discount = fin.discount;
-    orderDoc.delivery_fee = fin.deliveryFee;
-    orderDoc.grand_total = fin.grandTotal;
-    orderDoc.amount_paid = fin.amountPaid;
-    orderDoc.outstanding_balance = fin.outstandingBalance;
-    orderDoc.cod_collection_amount = fin.codCollectionAmount;
-    orderDoc.payment_method = nextPaymentMethod;
-    orderDoc.payment_status = nextPaymentStatus;
-    orderDoc.order_date = params.order_date;
-    orderDoc.expected_dispatch_date =
-      params.expected_dispatch_date || orderDoc.expected_dispatch_date || params.order_date;
-    orderDoc.courier_id = cleanCourierId;
-    orderDoc.courier_name = courierName;
-    if (params.tracking_number !== undefined) {
-      orderDoc.tracking_number = params.tracking_number?.trim() || null;
-    }
-    if (params.courier_reference_number !== undefined) {
-      orderDoc.courier_reference_number =
-        params.courier_reference_number?.trim() || null;
-    }
-    if (params.notes !== undefined) {
-      orderDoc.notes = params.notes?.trim() || null;
-    }
-    orderDoc.updated_by = params.actor_id;
+    const nextNotes =
+      params.notes !== undefined ? params.notes?.trim() || null : orderDoc.notes;
 
     // Handle optional status change right from Edit Order modal
     const now = new Date();
     const prevStatus = orderDoc.order_status as OrderStatus;
     const requestedStatus = params.order_status;
+    let nextOrderStatus: OrderStatus = prevStatus;
+    let nextDispatchedAt = orderDoc.dispatched_at;
+    let nextDeliveredAt = orderDoc.delivered_at;
+    let nextReturnedAt = orderDoc.returned_at;
+    let nextCancelledAt = orderDoc.cancelled_at;
+
     if (requestedStatus && requestedStatus !== prevStatus) {
       const allowedNormal = getAllowedTargetStatuses(params.actor_role, prevStatus).includes(
         requestedStatus
@@ -827,93 +782,203 @@ export async function updateOrderDetailsTx(params: {
       }
 
       if (requestedStatus === "RETURNED") {
-        await ReturnRecordModel.create(
-          [
-            {
-              order_id: orderDoc._id,
-              return_reason: params.return_reason?.trim() || "Marked as Returned",
-              return_date: getColomboDateString(),
-              return_notes: orderDoc.notes,
-              courier_id: orderDoc.courier_id,
-              courier_name: orderDoc.courier_name,
-              is_active: true,
-              recorded_by: params.actor_id,
-              created_at: now,
-            },
-          ],
-          { session: session ?? undefined }
-        );
-        orderDoc.returned_at = now;
+        await tx.returnRecord.create({
+          data: {
+            order_id: orderDoc.id,
+            return_reason: params.return_reason?.trim() || "Marked as Returned",
+            return_date: getColomboDateString(),
+            return_notes: nextNotes,
+            courier_id: cleanCourierId,
+            courier_name: courierName,
+            is_active: true,
+            recorded_by: params.actor_id,
+            created_at: now,
+          },
+        });
+        nextReturnedAt = now;
       } else if (prevStatus === "RETURNED") {
-        await ReturnRecordModel.updateMany(
-          { order_id: orderDoc._id, is_active: true },
-          { $set: { is_active: false, restored_at: now, restored_by: params.actor_id } },
-          { session: session ?? undefined }
-        );
-        orderDoc.returned_at = null;
+        await tx.returnRecord.updateMany({
+          where: { order_id: orderDoc.id, is_active: true },
+          data: { is_active: false, restored_at: now, restored_by: params.actor_id },
+        });
+        nextReturnedAt = null;
       }
 
       if (requestedStatus === "DELIVERED") {
-        orderDoc.delivered_at = now;
+        nextDeliveredAt = now;
       } else if (prevStatus === "DELIVERED") {
-        orderDoc.delivered_at = null;
+        nextDeliveredAt = null;
       }
 
-      if (requestedStatus === "DISPATCHED" && !orderDoc.dispatched_at) {
-        orderDoc.dispatched_at = now;
+      if (requestedStatus === "DISPATCHED" && !nextDispatchedAt) {
+        nextDispatchedAt = now;
       }
       if (requestedStatus === "CANCELLED") {
-        orderDoc.cancelled_at = now;
+        nextCancelledAt = now;
       } else if (prevStatus === "CANCELLED") {
-        orderDoc.cancelled_at = null;
+        nextCancelledAt = null;
       }
 
-      orderDoc.order_status = requestedStatus;
+      nextOrderStatus = requestedStatus;
 
-      await OrderStatusHistoryModel.create(
-        [
-          {
-            order_id: orderDoc._id,
-            previous_status: prevStatus,
-            new_status: requestedStatus,
-            is_restore: false,
-            notes: `Updated via Edit Order (${prevStatus} → ${requestedStatus})`,
-            changed_by: params.actor_id,
-            changed_by_name: params.actor_name,
-            changed_by_role: params.actor_role,
-            changed_at: now,
-          },
-        ],
-        { session: session ?? undefined }
-      );
+      await tx.orderStatusHistory.create({
+        data: {
+          order_id: orderDoc.id,
+          previous_status: prevStatus,
+          new_status: requestedStatus,
+          is_restore: false,
+          notes: `Updated via Edit Order (${prevStatus} → ${requestedStatus})`,
+          changed_by: params.actor_id,
+          changed_by_name: params.actor_name,
+          changed_by_role: params.actor_role,
+          changed_at: now,
+        },
+      });
     }
 
-    await orderDoc.save({ session: session ?? undefined });
+    const existingItemIds = new Set(orderDoc.items.map((it) => it.id));
+    const nextItemIds = new Set(normalizedItems.map((it) => it.id));
+    const removedItemIds = orderDoc.items
+      .filter((it) => !nextItemIds.has(it.id))
+      .map((it) => it.id);
 
-    await StaffActivityLogModel.create(
-      [
-        {
-          staff_id: params.actor_id,
-          staff_name: params.actor_name,
-          action_type: "ORDER_UPDATED",
-          entity_type: "order",
-          entity_id: orderDoc._id,
-          order_id: orderDoc._id,
-          order_number: orderDoc.order_number,
-          description: `${params.actor_name} edited order ${orderDoc.order_number} (${orderDoc.product_code})`,
-          metadata: {
-            product_code: orderDoc.product_code,
-            grand_total: fin.grandTotal,
-            item_count: normalizedItems.length,
+    if (removedItemIds.length > 0) {
+      await releaseOrderItemAllocationsTx(
+        removedItemIds,
+        nextOrderNumberValue,
+        tx,
+        { actor_id: params.actor_id, actor_name: params.actor_name }
+      );
+      await tx.orderItem.deleteMany({
+        where: { id: { in: removedItemIds } },
+      });
+    }
+
+    for (const item of normalizedItems) {
+      if (existingItemIds.has(item.id)) {
+        await tx.orderItem.update({
+          where: { id: item.id },
+          data: {
+            product_code: item.product_code,
+            product_name: item.product_name,
+            size: item.size,
+            size_label: item.size_label ?? null,
+            colour: item.colour ?? null,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+            line_total: item.line_total,
           },
-          created_at: now,
-        },
-      ],
-      { session: session ?? undefined }
-    );
+        });
+      } else {
+        await tx.orderItem.create({
+          data: {
+            id: item.id || crypto.randomUUID(),
+            order_id: orderDoc.id,
+            product_code: item.product_code,
+            product_name: item.product_name,
+            size: item.size,
+            size_label: item.size_label ?? null,
+            colour: item.colour ?? null,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+            line_total: item.line_total,
+          },
+        });
+      }
+    }
 
-    await refreshCustomerStats(orderDoc.customer_id, session);
-    return serializeDoc<OrderRecord>(orderDoc);
+    const updatedOrder = await tx.order.update({
+      where: { id: orderDoc.id },
+      data: {
+        order_number: nextOrderNumberValue,
+        order_source: params.order_source ?? orderDoc.order_source,
+        customer_name: params.customer_name.trim(),
+        customer_phone: normPhone,
+        delivery_address: params.delivery_address.trim(),
+        city: params.city?.trim() || orderDoc.city || "Colombo",
+        district: params.district?.trim() || orderDoc.district || "Colombo",
+        product_code: primaryProductCode,
+        product_name:
+          distinctNames.length > 1
+            ? distinctNames.join(", ")
+            : (params.product_name !== undefined
+                ? params.product_name?.trim() || primaryItem?.product_name || null
+                : primaryItem?.product_name || orderDoc.product_name || null),
+        size: (primaryItem?.size ?? params.size ?? orderDoc.size) as OrderSize,
+        custom_size_details:
+          primaryItem?.size === "Custom"
+            ? primaryItem.size_label || null
+            : params.custom_size_details !== undefined
+              ? params.custom_size_details?.trim() || null
+              : orderDoc.custom_size_details,
+        colour:
+          distinctColours.length > 0
+            ? distinctColours.join(", ")
+            : params.colour !== undefined
+              ? params.colour?.trim() || null
+              : null,
+        quantity: totalQty,
+        product_subtotal: fin.productSubtotal,
+        discount: fin.discount,
+        delivery_fee: fin.deliveryFee,
+        grand_total: fin.grandTotal,
+        amount_paid: fin.amountPaid,
+        outstanding_balance: fin.outstandingBalance,
+        cod_collection_amount: fin.codCollectionAmount,
+        payment_method: nextPaymentMethod,
+        payment_status: nextPaymentStatus,
+        payment_confirmation_date: nextPaymentConfirmationDate,
+        payment_confirmed_by: nextPaymentConfirmedBy,
+        order_status: nextOrderStatus,
+        order_date: params.order_date,
+        expected_dispatch_date:
+          params.expected_dispatch_date || orderDoc.expected_dispatch_date || params.order_date,
+        courier_id: cleanCourierId,
+        courier_name: courierName,
+        tracking_number:
+          params.tracking_number !== undefined
+            ? params.tracking_number?.trim() || null
+            : orderDoc.tracking_number,
+        courier_reference_number:
+          params.courier_reference_number !== undefined
+            ? params.courier_reference_number?.trim() || null
+            : orderDoc.courier_reference_number,
+        dispatched_at: nextDispatchedAt,
+        delivered_at: nextDeliveredAt,
+        returned_at: nextReturnedAt,
+        cancelled_at: nextCancelledAt,
+        notes: nextNotes,
+        updated_by: params.actor_id,
+      },
+      include: { items: true },
+    });
+
+    await syncOrderStockAndProductionTx(updatedOrder.id, tx, {
+      actor_id: params.actor_id,
+      actor_name: params.actor_name,
+    });
+
+    await tx.staffActivityLog.create({
+      data: {
+        staff_id: params.actor_id,
+        staff_name: params.actor_name,
+        action_type: "ORDER_UPDATED",
+        entity_type: "order",
+        entity_id: updatedOrder.id,
+        order_id: updatedOrder.id,
+        order_number: updatedOrder.order_number,
+        description: `${params.actor_name} edited order ${updatedOrder.order_number} (${updatedOrder.product_code})`,
+        metadata: {
+          product_code: updatedOrder.product_code,
+          grand_total: fin.grandTotal,
+          item_count: normalizedItems.length,
+        },
+        created_at: now,
+      },
+    });
+
+    await refreshCustomerStats(updatedOrder.customer_id, tx);
+    return serializeDoc<OrderRecord>(updatedOrder);
   });
 }
 
@@ -927,53 +992,44 @@ export async function deleteOrderTx(params: {
     throw new Error("Permission denied: your role cannot delete orders.");
   }
 
-  return runWithOptionalTransaction(async (session) => {
-    const orderDoc = await OrderModel.findById(params.order_id).session(session);
+  return runInTransaction(async (tx) => {
+    const orderDoc = await tx.order.findUnique({
+      where: { id: params.order_id },
+      select: { id: true, order_number: true, customer_id: true, customer_name: true },
+    });
     if (!orderDoc) throw new Error("Order not found.");
 
     const orderNumber = String(orderDoc.order_number);
     const customerId = String(orderDoc.customer_id);
     const customerName = String(orderDoc.customer_name);
 
-    await Promise.all([
-      OrderModel.deleteOne({ _id: orderDoc._id }, { session: session ?? undefined }),
-      OrderStatusHistoryModel.deleteMany(
-        { order_id: orderDoc._id },
-        { session: session ?? undefined }
-      ),
-      PaymentTransactionModel.deleteMany(
-        { order_id: orderDoc._id },
-        { session: session ?? undefined }
-      ),
-      ReturnRecordModel.deleteMany(
-        { order_id: orderDoc._id },
-        { session: session ?? undefined }
-      ),
-    ]);
+    await releaseOrderStockBeforeDeleteTx(orderDoc.id, orderNumber, tx, {
+      actor_id: params.actor_id,
+      actor_name: params.actor_name,
+    });
 
-    await StaffActivityLogModel.create(
-      [
-        {
-          staff_id: params.actor_id,
-          staff_name: params.actor_name,
-          action_type: "ORDER_DELETED",
-          entity_type: "order",
-          entity_id: orderDoc._id,
-          order_id: orderDoc._id,
-          order_number: orderNumber,
-          description: `${params.actor_name} deleted order ${orderNumber} (${customerName})`,
-          metadata: { order_number: orderNumber, customer_name: customerName },
-          created_at: new Date(),
-        },
-      ],
-      { session: session ?? undefined }
-    );
+    await tx.order.delete({ where: { id: orderDoc.id } });
+
+    await tx.staffActivityLog.create({
+      data: {
+        staff_id: params.actor_id,
+        staff_name: params.actor_name,
+        action_type: "ORDER_DELETED",
+        entity_type: "order",
+        entity_id: orderDoc.id,
+        order_id: null,
+        order_number: orderNumber,
+        description: `${params.actor_name} deleted order ${orderNumber} (${customerName})`,
+        metadata: { order_number: orderNumber, customer_name: customerName },
+        created_at: new Date(),
+      },
+    });
 
     if (customerId) {
-      await refreshCustomerStats(customerId, session);
+      await refreshCustomerStats(customerId, tx);
     }
 
-    return { deleted: true, id: String(orderDoc._id), order_number: orderNumber };
+    return { deleted: true, id: String(orderDoc.id), order_number: orderNumber };
   });
 }
 
@@ -991,8 +1047,11 @@ export async function updateOrderStatusTx(params: {
   tracking_number?: string | null;
   courier_reference_number?: string | null;
 }): Promise<OrderRecord> {
-  return runWithOptionalTransaction(async (session) => {
-    const orderDoc = await OrderModel.findById(params.order_id).session(session);
+  return runInTransaction(async (tx) => {
+    const orderDoc = await tx.order.findUnique({
+      where: { id: params.order_id },
+      include: { items: true },
+    });
     if (!orderDoc) throw new Error("Order not found.");
 
     const prevStatus = orderDoc.order_status as OrderStatus;
@@ -1018,84 +1077,80 @@ export async function updateOrderStatusTx(params: {
       if (!params.return_reason?.trim()) {
         throw new Error("Return reason is required when marking an order as Returned.");
       }
-      await ReturnRecordModel.create(
-        [
-          {
-            order_id: orderDoc._id,
-            return_reason: params.return_reason.trim(),
-            return_date: params.return_date || getColomboDateString(),
-            return_notes: params.return_notes?.trim() || null,
-            courier_id: orderDoc.courier_id,
-            courier_name: orderDoc.courier_name,
-            is_active: true,
-            recorded_by: params.actor_id,
-            created_at: now,
-          },
-        ],
-        { session: session ?? undefined }
-      );
+      await tx.returnRecord.create({
+        data: {
+          order_id: orderDoc.id,
+          return_reason: params.return_reason.trim(),
+          return_date: params.return_date || getColomboDateString(),
+          return_notes: params.return_notes?.trim() || null,
+          courier_id: orderDoc.courier_id,
+          courier_name: orderDoc.courier_name,
+          is_active: true,
+          recorded_by: params.actor_id,
+          created_at: now,
+        },
+      });
     }
 
     if (prevStatus === "RETURNED" && params.new_status !== "RETURNED") {
-      await ReturnRecordModel.updateMany(
-        { order_id: orderDoc._id, is_active: true },
-        {
-          $set: {
-            is_active: false,
-            restored_at: now,
-            restored_by: params.actor_id,
-          },
+      await tx.returnRecord.updateMany({
+        where: { order_id: orderDoc.id, is_active: true },
+        data: {
+          is_active: false,
+          restored_at: now,
+          restored_by: params.actor_id,
         },
-        { session: session ?? undefined }
-      );
+      });
     }
 
     // Update status ONLY (never auto-modify payment_status!)
-    orderDoc.order_status = params.new_status;
-    if (params.tracking_number?.trim()) {
-      orderDoc.tracking_number = params.tracking_number.trim();
-    }
-    if (params.courier_reference_number?.trim()) {
-      orderDoc.courier_reference_number = params.courier_reference_number.trim();
-    }
-    if (params.new_status === "DISPATCHED" && !orderDoc.dispatched_at) {
-      orderDoc.dispatched_at = now;
-    }
-    if (params.new_status === "DELIVERED") {
-      orderDoc.delivered_at = now;
-    } else if (prevStatus === "DELIVERED") {
-      orderDoc.delivered_at = null;
-    }
-    if (params.new_status === "RETURNED") {
-      orderDoc.returned_at = now;
-    } else if (prevStatus === "RETURNED") {
-      orderDoc.returned_at = null;
-    }
-    if (params.new_status === "CANCELLED") {
-      orderDoc.cancelled_at = now;
-    } else if (prevStatus === "CANCELLED") {
-      orderDoc.cancelled_at = null;
-    }
-    orderDoc.updated_by = params.actor_id;
+    const updatedOrder = await tx.order.update({
+      where: { id: orderDoc.id },
+      data: {
+        order_status: params.new_status,
+        tracking_number: params.tracking_number?.trim() || orderDoc.tracking_number,
+        courier_reference_number:
+          params.courier_reference_number?.trim() || orderDoc.courier_reference_number,
+        dispatched_at:
+          params.new_status === "DISPATCHED" && !orderDoc.dispatched_at
+            ? now
+            : orderDoc.dispatched_at,
+        delivered_at:
+          params.new_status === "DELIVERED"
+            ? now
+            : prevStatus === "DELIVERED"
+              ? null
+              : orderDoc.delivered_at,
+        returned_at:
+          params.new_status === "RETURNED"
+            ? now
+            : prevStatus === "RETURNED"
+              ? null
+              : orderDoc.returned_at,
+        cancelled_at:
+          params.new_status === "CANCELLED"
+            ? now
+            : prevStatus === "CANCELLED"
+              ? null
+              : orderDoc.cancelled_at,
+        updated_by: params.actor_id,
+      },
+      include: { items: true },
+    });
 
-    await orderDoc.save({ session: session ?? undefined });
-
-    await OrderStatusHistoryModel.create(
-      [
-        {
-          order_id: orderDoc._id,
-          previous_status: prevStatus,
-          new_status: params.new_status,
-          is_restore: Boolean(params.is_restore),
-          notes: params.notes?.trim() || null,
-          changed_by: params.actor_id,
-          changed_by_name: params.actor_name,
-          changed_by_role: params.actor_role,
-          changed_at: now,
-        },
-      ],
-      { session: session ?? undefined }
-    );
+    await tx.orderStatusHistory.create({
+      data: {
+        order_id: orderDoc.id,
+        previous_status: prevStatus,
+        new_status: params.new_status,
+        is_restore: Boolean(params.is_restore),
+        notes: params.notes?.trim() || null,
+        changed_by: params.actor_id,
+        changed_by_name: params.actor_name,
+        changed_by_role: params.actor_role,
+        changed_at: now,
+      },
+    });
 
     const actionType = params.is_restore
       ? "ORDER_RESTORED"
@@ -1109,31 +1164,33 @@ export async function updateOrderStatusTx(params: {
               ? "ORDER_RETURNED"
               : "ORDER_STATUS_UPDATED";
 
-    await StaffActivityLogModel.create(
-      [
-        {
-          staff_id: params.actor_id,
-          staff_name: params.actor_name,
-          action_type: actionType,
-          entity_type: "order",
-          entity_id: orderDoc._id,
-          order_id: orderDoc._id,
-          order_number: orderDoc.order_number,
-          description: `${params.actor_name} changed ${orderDoc.order_number} status from ${prevStatus} to ${params.new_status}`,
-          metadata: {
-            previous_status: prevStatus,
-            new_status: params.new_status,
-            is_restore: Boolean(params.is_restore),
-            notes: params.notes ?? null,
-          },
-          created_at: now,
+    await tx.staffActivityLog.create({
+      data: {
+        staff_id: params.actor_id,
+        staff_name: params.actor_name,
+        action_type: actionType,
+        entity_type: "order",
+        entity_id: orderDoc.id,
+        order_id: orderDoc.id,
+        order_number: orderDoc.order_number,
+        description: `${params.actor_name} changed ${orderDoc.order_number} status from ${prevStatus} to ${params.new_status}`,
+        metadata: {
+          previous_status: prevStatus,
+          new_status: params.new_status,
+          is_restore: Boolean(params.is_restore),
+          notes: params.notes ?? null,
         },
-      ],
-      { session: session ?? undefined }
-    );
+        created_at: now,
+      },
+    });
 
-    await refreshCustomerStats(orderDoc.customer_id, session);
-    return serializeDoc<OrderRecord>(orderDoc);
+    await syncOrderStockAndProductionTx(orderDoc.id, tx, {
+      actor_id: params.actor_id,
+      actor_name: params.actor_name,
+    });
+
+    await refreshCustomerStats(orderDoc.customer_id, tx);
+    return serializeDoc<OrderRecord>(updatedOrder);
   });
 }
 
@@ -1163,8 +1220,11 @@ export async function recordOrderPaymentTx(params: {
     );
   }
 
-  return runWithOptionalTransaction(async (session) => {
-    const orderDoc = await OrderModel.findById(params.order_id).session(session);
+  return runInTransaction(async (tx) => {
+    const orderDoc = await tx.order.findUnique({
+      where: { id: params.order_id },
+      include: { items: true },
+    });
     if (!orderDoc) throw new Error("Order not found.");
 
     const currentPaid = Number(orderDoc.amount_paid || 0);
@@ -1187,77 +1247,65 @@ export async function recordOrderPaymentTx(params: {
     });
 
     const now = new Date();
-    orderDoc.payment_method = params.payment_method;
-    orderDoc.payment_status = params.new_payment_status;
-    orderDoc.amount_paid = fin.amountPaid;
-    orderDoc.grand_total = fin.grandTotal;
-    orderDoc.outstanding_balance = fin.outstandingBalance;
-    orderDoc.cod_collection_amount = fin.codCollectionAmount;
-    if (params.reference_number?.trim()) {
-      orderDoc.payment_reference = params.reference_number.trim();
-    }
-    if (params.proof_url?.trim()) {
-      orderDoc.payment_proof_url = params.proof_url.trim();
-    }
-    if (params.confirm_payment || params.new_payment_status === "PAID") {
-      orderDoc.payment_confirmation_date = now;
-      orderDoc.payment_confirmed_by = params.actor_id;
-    }
-    orderDoc.updated_by = params.actor_id;
+    const shouldConfirm = params.confirm_payment || params.new_payment_status === "PAID";
 
-    await orderDoc.save({ session: session ?? undefined });
+    const updatedOrder = await tx.order.update({
+      where: { id: orderDoc.id },
+      data: {
+        payment_method: params.payment_method,
+        payment_status: params.new_payment_status,
+        amount_paid: fin.amountPaid,
+        grand_total: fin.grandTotal,
+        outstanding_balance: fin.outstandingBalance,
+        cod_collection_amount: fin.codCollectionAmount,
+        payment_reference: params.reference_number?.trim() || orderDoc.payment_reference,
+        payment_proof_url: params.proof_url?.trim() || orderDoc.payment_proof_url,
+        payment_confirmation_date: shouldConfirm ? now : orderDoc.payment_confirmation_date,
+        payment_confirmed_by: shouldConfirm ? params.actor_id : orderDoc.payment_confirmed_by,
+        updated_by: params.actor_id,
+      },
+      include: { items: true },
+    });
 
-    await PaymentTransactionModel.create(
-      [
-        {
-          order_id: orderDoc._id,
-          amount: Number(params.amount || 0),
+    await tx.paymentTransaction.create({
+      data: {
+        order_id: orderDoc.id,
+        amount: Number(params.amount || 0),
+        transaction_type: params.transaction_type,
+        payment_method: params.payment_method,
+        payment_status_after: params.new_payment_status,
+        reference_number: params.reference_number?.trim() || null,
+        proof_url: params.proof_url?.trim() || null,
+        notes: params.notes?.trim() || null,
+        recorded_by: params.actor_id,
+        recorded_by_name: params.actor_name,
+        confirmed_by: shouldConfirm ? params.actor_id : null,
+        transaction_date: now,
+      },
+    });
+
+    await tx.staffActivityLog.create({
+      data: {
+        staff_id: params.actor_id,
+        staff_name: params.actor_name,
+        action_type: shouldConfirm ? "PAYMENT_CONFIRMED" : "PAYMENT_RECORDED",
+        entity_type: "payment",
+        entity_id: orderDoc.id,
+        order_id: orderDoc.id,
+        order_number: orderDoc.order_number,
+        description: `${params.actor_name} recorded ${params.transaction_type} of LKR ${params.amount} on ${orderDoc.order_number} (${params.new_payment_status})`,
+        metadata: {
+          amount: params.amount,
           transaction_type: params.transaction_type,
-          payment_method: params.payment_method,
-          payment_status_after: params.new_payment_status,
-          reference_number: params.reference_number?.trim() || null,
-          proof_url: params.proof_url?.trim() || null,
-          notes: params.notes?.trim() || null,
-          recorded_by: params.actor_id,
-          recorded_by_name: params.actor_name,
-          confirmed_by:
-            params.confirm_payment || params.new_payment_status === "PAID"
-              ? params.actor_id
-              : null,
-          transaction_date: now,
+          payment_status: params.new_payment_status,
+          amount_paid: fin.amountPaid,
+          outstanding_balance: fin.outstandingBalance,
         },
-      ],
-      { session: session ?? undefined }
-    );
+        created_at: now,
+      },
+    });
 
-    await StaffActivityLogModel.create(
-      [
-        {
-          staff_id: params.actor_id,
-          staff_name: params.actor_name,
-          action_type:
-            params.confirm_payment || params.new_payment_status === "PAID"
-              ? "PAYMENT_CONFIRMED"
-              : "PAYMENT_RECORDED",
-          entity_type: "payment",
-          entity_id: orderDoc._id,
-          order_id: orderDoc._id,
-          order_number: orderDoc.order_number,
-          description: `${params.actor_name} recorded ${params.transaction_type} of LKR ${params.amount} on ${orderDoc.order_number} (${params.new_payment_status})`,
-          metadata: {
-            amount: params.amount,
-            transaction_type: params.transaction_type,
-            payment_status: params.new_payment_status,
-            amount_paid: fin.amountPaid,
-            outstanding_balance: fin.outstandingBalance,
-          },
-          created_at: now,
-        },
-      ],
-      { session: session ?? undefined }
-    );
-
-    return serializeDoc<OrderRecord>(orderDoc);
+    return serializeDoc<OrderRecord>(updatedOrder);
   });
 }
 
@@ -1275,59 +1323,52 @@ export async function recordCourierExportTx(params: {
     throw new Error("Permission denied: cannot export courier sheets.");
   }
 
-  return runWithOptionalTransaction(async (session) => {
+  return runInTransaction(async (tx) => {
     const batchId = crypto.randomUUID();
     const now = new Date();
 
-    await CourierExportBatchModel.create(
-      [
-        {
-          _id: batchId,
-          dispatch_date: params.dispatch_date,
-          courier_id: params.courier_id ?? null,
-          courier_name: params.courier_name,
-          file_name: params.file_name,
-          order_count: params.order_ids.length,
-          order_ids: params.order_ids,
-          exported_by: params.actor_id,
-          exported_by_name: params.actor_name,
-          exported_at: now,
-        },
-      ],
-      { session: session ?? undefined }
-    );
+    await tx.courierExportBatch.create({
+      data: {
+        id: batchId,
+        dispatch_date: params.dispatch_date,
+        courier_id: params.courier_id ?? null,
+        courier_name: params.courier_name,
+        file_name: params.file_name,
+        order_count: params.order_ids.length,
+        order_ids: params.order_ids,
+        exported_by: params.actor_id,
+        exported_by_name: params.actor_name,
+        exported_at: now,
+      },
+    });
 
     if (params.order_ids.length > 0) {
-      await OrderModel.updateMany(
-        { _id: { $in: params.order_ids } },
-        {
-          $set: { last_exported_at: now },
-          $inc: { export_count: 1 },
+      await tx.order.updateMany({
+        where: { id: { in: params.order_ids } },
+        data: {
+          last_exported_at: now,
+          export_count: { increment: 1 },
         },
-        { session: session ?? undefined }
-      );
+      });
     }
 
-    await StaffActivityLogModel.create(
-      [
-        {
-          staff_id: params.actor_id,
-          staff_name: params.actor_name,
-          action_type: "COURIER_SHEET_EXPORTED",
-          entity_type: "export",
-          entity_id: batchId,
-          description: `${params.actor_name} exported ${params.file_name} (${params.order_ids.length} orders for ${params.courier_name})`,
-          metadata: {
-            dispatch_date: params.dispatch_date,
-            courier_name: params.courier_name,
-            order_count: params.order_ids.length,
-            file_name: params.file_name,
-          },
-          created_at: now,
+    await tx.staffActivityLog.create({
+      data: {
+        staff_id: params.actor_id,
+        staff_name: params.actor_name,
+        action_type: "COURIER_SHEET_EXPORTED",
+        entity_type: "export",
+        entity_id: batchId,
+        description: `${params.actor_name} exported ${params.file_name} (${params.order_ids.length} orders for ${params.courier_name})`,
+        metadata: {
+          dispatch_date: params.dispatch_date,
+          courier_name: params.courier_name,
+          order_count: params.order_ids.length,
+          file_name: params.file_name,
         },
-      ],
-      { session: session ?? undefined }
-    );
+        created_at: now,
+      },
+    });
 
     return batchId;
   });
@@ -1364,7 +1405,7 @@ export async function bulkMarkDispatchedTx(params: {
 
 export async function getStaffCount(): Promise<number> {
   await connectToDatabase();
-  return StaffUserModel.countDocuments();
+  return prisma.staffUser.count();
 }
 
 export interface BulkImportOrderEntry {
@@ -1411,10 +1452,7 @@ export interface BulkImportOrderOutcome {
 }
 
 /**
- * High-speed batched MongoDB persistence for Excel bulk order imports.
- * Ensures upserted customers, unique Order IDs, order items, status histories,
- * return records, payment transactions, and staff logs complete in seconds rather
- * than opening hundreds of sequential ACID transactions.
+ * High-speed batched PostgreSQL persistence for Excel bulk order imports.
  */
 export async function bulkCreateOrdersBatch(params: {
   orders: BulkImportOrderEntry[];
@@ -1426,6 +1464,7 @@ export async function bulkCreateOrdersBatch(params: {
   duplicateCount: number;
   failedCount: number;
   statusBreakdown: Record<string, number>;
+  stockSummary: StockSyncResult;
   results: BulkImportOrderOutcome[];
 }> {
   if (!canCreateOrders(params.actor_role)) {
@@ -1453,11 +1492,12 @@ export async function bulkCreateOrdersBatch(params: {
       duplicateCount: 0,
       failedCount: 0,
       statusBreakdown,
+      stockSummary: { allocatedUnits: 0, shortageUnits: 0, releasedUnits: 0 },
       results,
     };
   }
 
-  // 1. Check existing Order IDs in DB cleanly in ONE query
+  // 1. Check existing Order IDs in DB cleanly
   const candidateNumbers = Array.from(
     new Set(
       params.orders
@@ -1466,16 +1506,16 @@ export async function bulkCreateOrdersBatch(params: {
     )
   );
   const existingOrderUpper = new Set<string>();
-  if (candidateNumbers.length > 0) {
-    const orFilters = candidateNumbers.map((num) => ({
-      order_number: new RegExp(
-        `^${num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-        "i"
-      ),
-    }));
-    const existingDocs = await OrderModel.find({ $or: orFilters })
-      .select("order_number")
-      .lean();
+  for (let i = 0; i < candidateNumbers.length; i += 200) {
+    const chunk = candidateNumbers.slice(i, i + 200);
+    const existingDocs = await prisma.order.findMany({
+      where: {
+        OR: chunk.map((num) => ({
+          order_number: { equals: num, mode: "insensitive" },
+        })),
+      },
+      select: { order_number: true },
+    });
     for (const d of existingDocs) {
       existingOrderUpper.add(String(d.order_number).trim().toUpperCase());
     }
@@ -1494,15 +1534,18 @@ export async function bulkCreateOrdersBatch(params: {
 
   const [existingCustomerDocs, courierDocs] = await Promise.all([
     uniquePhones.size > 0
-      ? CustomerModel.find({ phone: { $in: Array.from(uniquePhones) } }).lean()
+      ? prisma.customer.findMany({
+          where: { phone: { in: Array.from(uniquePhones) } },
+          include: { addresses: true },
+        })
       : Promise.resolve([]),
-    CourierCompanyModel.find({}).select("_id name").lean(),
+    prisma.courierCompany.findMany({ select: { id: true, name: true } }),
   ]);
 
   const customerByPhone = new Map<
     string,
     {
-      _id: string;
+      id: string;
       full_name: string;
       phone: string;
       addresses: Array<{
@@ -1520,10 +1563,18 @@ export async function bulkCreateOrdersBatch(params: {
 
   for (const c of existingCustomerDocs) {
     customerByPhone.set(String(c.phone), {
-      _id: String(c._id),
-      full_name: String(c.full_name),
-      phone: String(c.phone),
-      addresses: Array.isArray(c.addresses) ? [...c.addresses] : [],
+      id: c.id,
+      full_name: c.full_name,
+      phone: c.phone,
+      addresses: c.addresses.map((a) => ({
+        id: a.id,
+        customer_id: a.customer_id,
+        label: a.label,
+        address_line: a.address_line,
+        city: a.city,
+        district: a.district,
+        is_default: a.is_default,
+      })),
       isNew: false,
     });
   }
@@ -1531,8 +1582,8 @@ export async function bulkCreateOrdersBatch(params: {
   const courierByLowerName = new Map<string, { id: string; name: string }>();
   for (const c of courierDocs) {
     courierByLowerName.set(String(c.name).trim().toLowerCase(), {
-      id: String(c._id),
-      name: String(c.name),
+      id: c.id,
+      name: c.name,
     });
   }
 
@@ -1598,6 +1649,7 @@ export async function bulkCreateOrdersBatch(params: {
       duplicateCount,
       failedCount,
       statusBreakdown,
+      stockSummary: { allocatedUnits: 0, shortageUnits: 0, releasedUnits: 0 },
       results,
     };
   }
@@ -1607,19 +1659,20 @@ export async function bulkCreateOrdersBatch(params: {
   if (autoIdNeeded > 0) {
     while (autoIdsQueue.length < autoIdNeeded) {
       const batchAsk = autoIdNeeded - autoIdsQueue.length;
-      const counter = await CounterModel.findByIdAndUpdate(
-        "order_number",
-        { $inc: { seq: batchAsk } },
-        { upsert: true, new: true }
-      );
+      const counter = await prisma.counter.upsert({
+        where: { id: "order_number" },
+        create: { id: "order_number", seq: batchAsk },
+        update: { seq: { increment: batchAsk } },
+      });
       const startSeq = Number(counter.seq) - batchAsk + 1;
       const candidates = Array.from(
         { length: batchAsk },
         (_, i) => `${prefix}${String(startSeq + i).padStart(6, "0")}`
       );
-      const collisions = await OrderModel.find({ order_number: { $in: candidates } })
-        .select("order_number")
-        .lean();
+      const collisions = await prisma.order.findMany({
+        where: { order_number: { in: candidates } },
+        select: { order_number: true },
+      });
       const collisionSet = new Set(collisions.map((d) => String(d.order_number)));
       for (const c of candidates) {
         if (!collisionSet.has(c) && !seenInBatch.has(c.toUpperCase())) {
@@ -1630,25 +1683,22 @@ export async function bulkCreateOrdersBatch(params: {
     }
   }
 
-  // 4. Prepare Customer upserts and Order/History/Return/Payment documents
-  const newCustomersToInsert: Array<Record<string, unknown>> = [];
-  const customerAddressAdditions = new Map<
-    string,
-    Array<Record<string, unknown>>
-  >();
-  const customerStatIncrements = new Map<
-    string,
-    { orders: number; purchaseValue: number; fullName: string }
-  >();
+  // 4. Prepare Customer upserts and Order/Item/History/Return/Payment rows
+  const newCustomersToInsert: Prisma.CustomerCreateManyInput[] = [];
+  const newAddressesToInsert: Prisma.CustomerAddressCreateManyInput[] = [];
+  const touchedCustomerIds = new Set<string>();
+  const customerLatestName = new Map<string, string>();
 
   const preparedDocs: Array<{
     entry: BulkImportOrderEntry;
     orderId: string;
     orderNumber: string;
-    orderDoc: Record<string, unknown>;
-    historyDoc: Record<string, unknown>;
-    returnDoc: Record<string, unknown> | null;
-    paymentDoc: Record<string, unknown> | null;
+    customerId: string;
+    orderRow: Prisma.OrderCreateManyInput;
+    itemRows: Prisma.OrderItemCreateManyInput[];
+    historyRow: Prisma.OrderStatusHistoryCreateManyInput;
+    returnRow: Prisma.ReturnRecordCreateManyInput | null;
+    paymentRow: Prisma.PaymentTransactionCreateManyInput | null;
   }> = [];
 
   for (const { entry, normPhone, explicitOrderNum } of validPrepared) {
@@ -1671,7 +1721,7 @@ export async function bulkCreateOrdersBatch(params: {
         is_default: true,
       };
       customer = {
-        _id: custId,
+        id: custId,
         full_name: entry.customer_name.trim(),
         phone: normPhone,
         addresses: [addrObj],
@@ -1679,15 +1729,15 @@ export async function bulkCreateOrdersBatch(params: {
       };
       customerByPhone.set(normPhone, customer);
       newCustomersToInsert.push({
-        _id: custId,
+        id: custId,
         full_name: customer.full_name,
         phone: normPhone,
         total_orders: 0,
         total_purchase_value: 0,
         last_order_at: now,
         created_by: params.actor_id,
-        addresses: [addrObj],
       });
+      newAddressesToInsert.push(addrObj);
     } else {
       const existingAddr = customer.addresses.find(
         (a) =>
@@ -1702,7 +1752,7 @@ export async function bulkCreateOrdersBatch(params: {
         const isFirst = customer.addresses.length === 0;
         const addrObj = {
           id: addressId,
-          customer_id: customer._id,
+          customer_id: customer.id,
           label: isFirst ? "Primary" : `Delivery #${customer.addresses.length + 1}`,
           address_line: cleanAddr,
           city: cleanCity,
@@ -1710,18 +1760,12 @@ export async function bulkCreateOrdersBatch(params: {
           is_default: isFirst,
         };
         customer.addresses.push(addrObj);
-        if (customer.isNew) {
-          const newCustDoc = newCustomersToInsert.find((c) => c._id === customer!._id);
-          if (newCustDoc && Array.isArray(newCustDoc.addresses)) {
-            (newCustDoc.addresses as Array<Record<string, unknown>>).push(addrObj);
-          }
-        } else {
-          const list = customerAddressAdditions.get(customer._id) ?? [];
-          list.push(addrObj);
-          customerAddressAdditions.set(customer._id, list);
-        }
+        newAddressesToInsert.push(addrObj);
       }
     }
+
+    touchedCustomerIds.add(customer.id);
+    customerLatestName.set(customer.id, entry.customer_name.trim());
 
     const fin = calculateOrderFinancials({
       productSubtotal: entry.product_subtotal,
@@ -1781,14 +1825,14 @@ export async function bulkCreateOrdersBatch(params: {
       null;
 
     const initialStatus = entry.initial_status;
-    const orderDoc: Record<string, unknown> = {
-      _id: orderId,
+    const orderRow: Prisma.OrderCreateManyInput = {
+      id: orderId,
       order_number: orderNumber,
       submission_token: null,
       order_source: entry.order_source || "whatsapp",
       intake_type: "manual",
       external_order_id: null,
-      customer_id: customer._id,
+      customer_id: customer.id,
       customer_address_id: addressId,
       customer_name: entry.customer_name.trim(),
       customer_phone: normPhone,
@@ -1801,7 +1845,6 @@ export async function bulkCreateOrdersBatch(params: {
       custom_size_details: entry.custom_size_details?.trim() || null,
       colour: primaryColour,
       quantity: totalQty,
-      items: normalizedItems,
       product_subtotal: fin.productSubtotal,
       discount: fin.discount,
       delivery_fee: fin.deliveryFee,
@@ -1832,7 +1875,20 @@ export async function bulkCreateOrdersBatch(params: {
       updated_by: params.actor_id,
     };
 
-    const historyDoc: Record<string, unknown> = {
+    const itemRows: Prisma.OrderItemCreateManyInput[] = normalizedItems.map((it) => ({
+      id: it.id,
+      order_id: orderId,
+      product_code: it.product_code,
+      product_name: it.product_name,
+      size: it.size,
+      size_label: it.size_label ?? null,
+      colour: it.colour ?? null,
+      quantity: it.quantity,
+      unit_price: it.unit_price,
+      line_total: it.line_total,
+    }));
+
+    const historyRow: Prisma.OrderStatusHistoryCreateManyInput = {
       order_id: orderId,
       previous_status: null,
       new_status: initialStatus,
@@ -1844,7 +1900,7 @@ export async function bulkCreateOrdersBatch(params: {
       changed_at: now,
     };
 
-    const returnDoc =
+    const returnRow: Prisma.ReturnRecordCreateManyInput | null =
       initialStatus === "RETURNED"
         ? {
             order_id: orderId,
@@ -1859,7 +1915,7 @@ export async function bulkCreateOrdersBatch(params: {
           }
         : null;
 
-    const paymentDoc =
+    const paymentRow: Prisma.PaymentTransactionCreateManyInput | null =
       fin.amountPaid > 0
         ? {
             order_id: orderId,
@@ -1877,138 +1933,125 @@ export async function bulkCreateOrdersBatch(params: {
           }
         : null;
 
-    // Track customer stats delta
-    const stat = customerStatIncrements.get(customer._id) ?? {
-      orders: 0,
-      purchaseValue: 0,
-      fullName: entry.customer_name.trim(),
-    };
-    if (initialStatus !== "CANCELLED") {
-      stat.orders += 1;
-    }
-    if (initialStatus !== "CANCELLED" && initialStatus !== "RETURNED") {
-      stat.purchaseValue = Math.round((stat.purchaseValue + fin.grandTotal) * 100) / 100;
-    }
-    customerStatIncrements.set(customer._id, stat);
-
     preparedDocs.push({
       entry,
       orderId,
       orderNumber,
-      orderDoc,
-      historyDoc,
-      returnDoc,
-      paymentDoc,
+      customerId: customer.id,
+      orderRow,
+      itemRows,
+      historyRow,
+      returnRow,
+      paymentRow,
     });
   }
 
   // 5. Execute bulk writes cleanly
   if (newCustomersToInsert.length > 0) {
-    try {
-      await CustomerModel.insertMany(newCustomersToInsert, { ordered: false });
-    } catch {
-      // Ignore any rare concurrent duplicate phone E11000 so order writes still succeed cleanly
-    }
-  }
-
-  const bulkCustomerOps: Array<Record<string, unknown>> = [];
-  for (const [custId, stat] of customerStatIncrements.entries()) {
-    const newAddrs = customerAddressAdditions.get(custId);
-    const updateSpec: Record<string, unknown> = {
-      $set: { full_name: stat.fullName, last_order_at: now },
-      $inc: {
-        total_orders: stat.orders,
-        total_purchase_value: stat.purchaseValue,
-      },
-    };
-    if (newAddrs && newAddrs.length > 0) {
-      updateSpec.$push = { addresses: { $each: newAddrs } };
-    }
-    bulkCustomerOps.push({
-      updateOne: { filter: { _id: custId }, update: updateSpec },
+    await prisma.customer.createMany({
+      data: newCustomersToInsert,
+      skipDuplicates: true,
     });
   }
-  if (bulkCustomerOps.length > 0) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await CustomerModel.bulkWrite(bulkCustomerOps as any, { ordered: false });
-  }
 
-  // Insert Orders with per-index failure tracking
-  const failedIndexSet = new Map<number, { isDup: boolean; message: string }>();
-  try {
-    await OrderModel.insertMany(
-      preparedDocs.map((p) => p.orderDoc),
-      { ordered: false }
-    );
-  } catch (err) {
-    const writeErrors = (
-      err as {
-        writeErrors?: Array<{ index: number; code?: number; errmsg?: string }>;
-        message?: string;
-      }
-    )?.writeErrors;
-    if (Array.isArray(writeErrors) && writeErrors.length > 0) {
-      for (const we of writeErrors) {
-        const msg = we.errmsg || "Insert failed";
-        failedIndexSet.set(we.index, {
-          isDup: we.code === 11000 || msg.includes("E11000"),
-          message: msg,
-        });
-      }
-    } else {
-      throw err;
+  // Ensure we use the actual customer IDs in DB if skipDuplicates ignored a concurrent phone insert
+  const existingAfterInsert = await prisma.customer.findMany({
+    where: { phone: { in: Array.from(uniquePhones) } },
+    select: { id: true, phone: true },
+  });
+  const canonicalCustIdByPhone = new Map(
+    existingAfterInsert.map((c) => [c.phone, c.id])
+  );
+  for (const p of preparedDocs) {
+    const normPhone =
+      normalizedPhoneMap.get(`${p.entry.rowNumber}:${p.entry.customer_phone}`) ||
+      normalizeSriLankanPhone(p.entry.customer_phone);
+    const canonicalId = canonicalCustIdByPhone.get(normPhone);
+    if (canonicalId && canonicalId !== p.customerId) {
+      p.customerId = canonicalId;
+      p.orderRow.customer_id = canonicalId;
+      p.orderRow.customer_address_id = null;
     }
   }
 
-  const succeededPrepared = preparedDocs.filter((_, idx) => !failedIndexSet.has(idx));
-  const historyDocs = succeededPrepared.map((p) => p.historyDoc);
-  const returnDocs = succeededPrepared
-    .map((p) => p.returnDoc)
-    .filter((d): d is Record<string, unknown> => Boolean(d));
-  const paymentDocs = succeededPrepared
-    .map((p) => p.paymentDoc)
-    .filter((d): d is Record<string, unknown> => Boolean(d));
+  if (newAddressesToInsert.length > 0) {
+    const validCustIds = new Set(existingAfterInsert.map((c) => c.id));
+    const safeAddrs = newAddressesToInsert.filter((a) => validCustIds.has(a.customer_id));
+    if (safeAddrs.length > 0) {
+      await prisma.customerAddress.createMany({
+        data: safeAddrs,
+        skipDuplicates: true,
+      });
+    }
+  }
+
+  await prisma.order.createMany({
+    data: preparedDocs.map((p) => p.orderRow),
+    skipDuplicates: true,
+  });
+
+  const insertedOrderRows = await prisma.order.findMany({
+    where: { id: { in: preparedDocs.map((p) => p.orderId) } },
+    select: { id: true },
+  });
+  const insertedIdSet = new Set(insertedOrderRows.map((o) => o.id));
+  const succeededPrepared = preparedDocs.filter((p) => insertedIdSet.has(p.orderId));
+
+  const itemRows = succeededPrepared.flatMap((p) => p.itemRows);
+  const historyRows = succeededPrepared.map((p) => p.historyRow);
+  const returnRows = succeededPrepared
+    .map((p) => p.returnRow)
+    .filter((d): d is Prisma.ReturnRecordCreateManyInput => Boolean(d));
+  const paymentRows = succeededPrepared
+    .map((p) => p.paymentRow)
+    .filter((d): d is Prisma.PaymentTransactionCreateManyInput => Boolean(d));
 
   await Promise.all([
-    historyDocs.length > 0
-      ? OrderStatusHistoryModel.insertMany(historyDocs, { ordered: false })
+    itemRows.length > 0
+      ? prisma.orderItem.createMany({ data: itemRows, skipDuplicates: true })
       : Promise.resolve(),
-    returnDocs.length > 0
-      ? ReturnRecordModel.insertMany(returnDocs, { ordered: false })
+    historyRows.length > 0
+      ? prisma.orderStatusHistory.createMany({ data: historyRows, skipDuplicates: true })
       : Promise.resolve(),
-    paymentDocs.length > 0
-      ? PaymentTransactionModel.insertMany(paymentDocs, { ordered: false })
+    returnRows.length > 0
+      ? prisma.returnRecord.createMany({ data: returnRows, skipDuplicates: true })
+      : Promise.resolve(),
+    paymentRows.length > 0
+      ? prisma.paymentTransaction.createMany({ data: paymentRows, skipDuplicates: true })
       : Promise.resolve(),
   ]);
 
-  let importedCount = 0;
-  preparedDocs.forEach((p, idx) => {
-    const fail = failedIndexSet.get(idx);
-    if (fail) {
-      if (fail.isDup) {
-        duplicateCount += 1;
-        results.push({
-          rowNumber: p.entry.rowNumber,
-          order_number: p.orderNumber,
-          customer_name: p.entry.customer_name,
-          itemCount: p.entry.items.length || 1,
-          order_status: p.entry.initial_status,
-          outcome: "duplicate",
-          message: `Order ${p.orderNumber} already exists in database`,
-        });
-      } else {
-        failedCount += 1;
-        results.push({
-          rowNumber: p.entry.rowNumber,
-          order_number: p.orderNumber,
-          customer_name: p.entry.customer_name,
-          itemCount: p.entry.items.length || 1,
-          order_status: p.entry.initial_status,
-          outcome: "failed",
-          message: fail.message,
+  // Refresh customer names and aggregate stats accurately for succeeded imports
+  const succeededCustomerIds = Array.from(
+    new Set(succeededPrepared.map((p) => p.customerId))
+  );
+  await Promise.all(
+    succeededCustomerIds.map(async (custId) => {
+      const latestName = customerLatestName.get(custId);
+      if (latestName) {
+        await prisma.customer.update({
+          where: { id: custId },
+          data: { full_name: latestName },
         });
       }
-      return;
+      await refreshCustomerStats(custId, prisma);
+    })
+  );
+
+  let importedCount = 0;
+  for (const p of preparedDocs) {
+    if (!insertedIdSet.has(p.orderId)) {
+      duplicateCount += 1;
+      results.push({
+        rowNumber: p.entry.rowNumber,
+        order_number: p.orderNumber,
+        customer_name: p.entry.customer_name,
+        itemCount: p.entry.items.length || 1,
+        order_status: p.entry.initial_status,
+        outcome: "duplicate",
+        message: `Order ${p.orderNumber} already exists in database`,
+      });
+      continue;
     }
 
     importedCount += 1;
@@ -2026,17 +2069,44 @@ export async function bulkCreateOrdersBatch(params: {
       outcome: "imported",
       message: `Imported (${p.entry.items.length || 1} item(s)) into ${p.entry.initial_status}`,
     });
-  });
+  }
+
+  const stockSummary: StockSyncResult = {
+    allocatedUnits: 0,
+    shortageUnits: 0,
+    releasedUnits: 0,
+  };
+
+  if (succeededPrepared.length > 0) {
+    await prisma.$transaction(
+      async (tx) => {
+        for (const p of succeededPrepared) {
+          const res = await syncOrderStockAndProductionTx(
+            p.orderId,
+            tx,
+            { actor_id: params.actor_id, actor_name: params.actor_name },
+            { isInitialCreation: true }
+          );
+          stockSummary.allocatedUnits += res.allocatedUnits;
+          stockSummary.shortageUnits += res.shortageUnits;
+          stockSummary.releasedUnits += res.releasedUnits;
+        }
+      },
+      { maxWait: 10000, timeout: 60000 }
+    );
+  }
 
   if (importedCount > 0) {
-    await StaffActivityLogModel.create({
-      staff_id: params.actor_id,
-      staff_name: params.actor_name,
-      action_type: "ORDER_CREATED",
-      entity_type: "order",
-      description: `${params.actor_name} imported ${importedCount} order(s) from Excel`,
-      metadata: { importedCount, statusBreakdown },
-      created_at: now,
+    await prisma.staffActivityLog.create({
+      data: {
+        staff_id: params.actor_id,
+        staff_name: params.actor_name,
+        action_type: "ORDER_CREATED",
+        entity_type: "order",
+        description: `${params.actor_name} imported ${importedCount} order(s) from Excel`,
+        metadata: { importedCount, statusBreakdown },
+        created_at: now,
+      },
     });
   }
 
@@ -2045,6 +2115,7 @@ export async function bulkCreateOrdersBatch(params: {
     duplicateCount,
     failedCount,
     statusBreakdown,
+    stockSummary,
     results,
   };
 }

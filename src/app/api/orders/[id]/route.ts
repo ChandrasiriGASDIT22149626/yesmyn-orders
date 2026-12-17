@@ -1,11 +1,6 @@
+import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { connectToDatabase, serializeDoc } from "@/lib/db/mongodb";
-import {
-  OrderModel,
-  OrderStatusHistoryModel,
-  PaymentTransactionModel,
-  ReturnRecordModel,
-} from "@/lib/db/models";
+import { connectToDatabase, prisma, serializeDoc } from "@/lib/db/prisma";
 import { deleteOrderTx, updateOrderDetailsTx } from "@/lib/db/services";
 import { requireApiStaff } from "@/lib/auth/session";
 import { canDeleteOrders, canEditOrderDetails } from "@/lib/auth/permissions";
@@ -23,7 +18,10 @@ export async function GET(
   const { id } = await context.params;
   await connectToDatabase();
 
-  const orderDoc = await OrderModel.findById(id).lean();
+  const orderDoc = await prisma.order.findUnique({
+    where: { id },
+    include: { items: true },
+  });
   if (!orderDoc) {
     return NextResponse.json({ error: "Order not found." }, { status: 404 });
   }
@@ -39,9 +37,18 @@ export async function GET(
   }
 
   const [historyDocs, paymentDocs, returnDocs] = await Promise.all([
-    OrderStatusHistoryModel.find({ order_id: id }).sort({ changed_at: -1 }).lean(),
-    PaymentTransactionModel.find({ order_id: id }).sort({ transaction_date: -1 }).lean(),
-    ReturnRecordModel.find({ order_id: id }).sort({ created_at: -1 }).lean(),
+    prisma.orderStatusHistory.findMany({
+      where: { order_id: id },
+      orderBy: { changed_at: "desc" },
+    }),
+    prisma.paymentTransaction.findMany({
+      where: { order_id: id },
+      orderBy: { transaction_date: "desc" },
+    }),
+    prisma.returnRecord.findMany({
+      where: { order_id: id },
+      orderBy: { created_at: "desc" },
+    }),
   ]);
 
   return NextResponse.json({
